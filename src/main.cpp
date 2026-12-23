@@ -57,7 +57,7 @@ extern "C" bool verifyRollbackLater() { return true; }
 #define EEPROM_ADDR_FAN_STATS 4400  // Статистика работы вентилятора (около 50 байт)
 
 // Версия прошивки
-#define FIRMWARE_VERSION "4.2.58"
+#define FIRMWARE_VERSION "4.2.59"
 #include "EventJournal.h"
 #include "OtaResultPolicy.h"
 #include "SettingsStore.h"
@@ -145,6 +145,13 @@ DallasTemperature sensors2(&oneWire2);
 
 // Заглушки данных (заменить на реальные функции управления котлом)
 SupplyGuard supplyGuard;
+bool latestSupplySampleOk = false;
+
+// Reporting freshness is independent of the control and recovery timers.
+bool supplyAvailable() {
+  return latestSupplySampleOk && supplyGuard.seen && !supplyGuard.fault &&
+         uint32_t(millis() - supplyGuard.lastGood) <= SupplyGuard::sampleGapMs;
+}
 bool supplyFaultApplied = false;
 bool supplyFaultFanWasOn = false;
 unsigned long supplyFaultStart = 0;
@@ -906,6 +913,7 @@ void updateTemperatures() {
       // Время конвертации прошло, читаем температуры
       if (sensorMapping.supply.length() == 16) {
         float temp = getTemperatureByAddress(sensorMapping.supply);
+        latestSupplySampleOk = SupplyGuard::validReading(temp);
         supplyGuard.sample(now, temp, temp != DEVICE_DISCONNECTED_C);
         if (temp != DEVICE_DISCONNECTED_C && temp != -127.0) {
           // Принимаем корректный результат преобразования во всём диапазоне датчика
@@ -3192,7 +3200,9 @@ void publishMqttState() {
   
   // Полный JSON со всеми данными
   DynamicJsonDocument doc(2048);
-  doc["supplyTemp"] = supplyTemp;
+  doc["supplyTempValid"] = supplyAvailable();
+  if (supplyAvailable()) doc["supplyTemp"] = supplyTemp;
+  else doc["supplyTemp"] = nullptr;
   doc["returnTemp"] = returnTemp;
   doc["boilerTemp"] = boilerTemp;
   doc["outdoorTemp"] = outdoorTemp;
@@ -3252,7 +3262,9 @@ void publishMqttSimple() {
   String ipTopic = mqttSettings.prefix + "/simple/ip";
   
   // Публикация температур датчиков
-  if (supplyTemp > 0) {
+  const bool available = supplyAvailable();
+  mqttClient.publish((tempTopic + "Available").c_str(), available ? "1" : "0", true);
+  if (available) {
     mqttClient.publish(tempTopic.c_str(), String(supplyTemp, 1).c_str(), false);
   }
   if (returnTemp > 0) {
@@ -4342,7 +4354,9 @@ void handleStatus() {
   doc["workModeName"] = (workMode == 0) ? "Авто" : "Комфорт";
   doc["homeTempSensorValid"] = isHomeTempSensorValid(millis());  // Статус датчика температуры дома
   doc["homeTempSensorLWTOnline"] = homeTempSensorLWTOnline;  // LWT статус датчика (online/offline)
-  doc["supplyTempValid"] = isSupplyTempValid();
+  doc["supplyTempValid"] = supplyAvailable();
+  doc["supplyConfigured"] = sensorMapping.supply.length() == 16;
+  doc["overheatTemp"] = workMode == 1 ? comfortSettings.warningTemp : autoSettings.overheatTemp;
   doc["supplySensorFault"] = supplyGuard.fault;
   doc["supplyRecoveryStable"] = supplyGuard.stabilizing;
   doc["supplyLastGoodAgeMs"] = uint32_t(millis() - supplyGuard.lastGood);

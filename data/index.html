@@ -89,6 +89,21 @@
             padding: 12px 8px;
         }
 
+        #faultButton {
+            background: transparent; border: 0; cursor: pointer; padding: 6px;
+            width: 44px; height: 44px; margin-right: 8px; border-radius: 8px;
+        }
+        #faultButton:focus-visible { outline: 2px solid #ffcf39; }
+        #faultButton[aria-expanded="true"] { background: #514122; }
+        #faultPanel {
+            margin: 0 10px 10px; padding: 10px 14px; border-left: 4px solid #ffcf39;
+            border-radius: 6px; background: #392f1c; color: #ffecbb;
+            text-align: left; font-size: 15px; line-height: 1.45; overflow-wrap: anywhere;
+        }
+        #faultPanel strong { color: #ffdb66; }
+        #faultReasons { margin: 4px 0 0; padding-left: 18px; }
+        #faultPanel[hidden], #faultButton[hidden] { display: none; }
+
         .header h1 {
             font-size: 22px;
             font-weight: 400;
@@ -862,8 +877,16 @@
         <div class="header">
             <div class="header-top">
                 <h1 onclick="showMain(); updateStatus();" title="На главную">🔥 Котел<span id="updateErrorBadge" class="update-error-badge" title="Ошибка обновления — нажмите, чтобы скрыть" onclick="event.stopPropagation(); dismissUpdateResult();">⚠</span></h1>
+                <button type="button" id="faultButton" hidden aria-controls="faultPanel" aria-expanded="false" aria-label="Неисправности">
+                    <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
+                        <path fill="#ffcf39" d="M13.5 4a2.9 2.9 0 0 1 5 0L31 26a2.5 2.5 0 0 1-2.2 3.7H3.2A2.5 2.5 0 0 1 1 26Z"/>
+                        <path d="M16 11v8" stroke="#282014" stroke-width="3.5" stroke-linecap="round"/>
+                        <circle cx="16" cy="24" r="1.9" fill="#282014"/>
+                    </svg>
+                </button>
                 <button class="menu-button" onclick="toggleMenu(event)" title="Меню">☰</button>
             </div>
+            <div id="faultPanel" hidden role="status"><strong>Требует внимания</strong><ul id="faultReasons"></ul></div>
             <div id="updateErrorHint" class="update-error-hint">Ошибка обновления</div>
             <div id="updateSuccessToast" class="update-success-toast">
                 <span id="updateSuccessText">Обновление установлено</span>
@@ -2325,6 +2348,59 @@
             }
         }
 
+        function faultReasons(d) {
+            if (!d) return ['Нет связи с контроллером. Показания на экране могли устареть.'];
+            const list = [];
+            if (d.state === 'OVERHEAT' || d.comfortState === 'OVERHEAT' ||
+                (d.supplyTempValid && d.supplyTemp >= d.overheatTemp)) list.push('Перегрев котла.');
+            if (d.supplyConfigured === false) list.push('В настройках не выбран датчик подачи.');
+            else if (d.supplyRecoveryStable) list.push('Датчик подачи снова отвечает. Идёт проверка стабильности показаний.');
+            else if (d.supplySensorFault || d.state === 'SENSOR_FAULT') list.push('Нет достоверной температуры подачи более 5 минут. Проверьте датчик и его подключение.');
+            else if (d.supplyTempValid === false) list.push('Нет свежих показаний датчика подачи.');
+            if (d.state === 'HEATING_TIMEOUT') list.push('Превышено время нагрева.');
+            if (d.coalBurned || d.state === 'COAL_BURNED') list.push('Контроллер обнаружил прогорание топлива.');
+            if (d.boilerExtinguished && !d.ignitionInProgress) list.push('Котёл погас.');
+            if (d.lowReturnTemp) list.push('Температура обратки ниже 40 °C.');
+            if (d.workMode === 1 && d.homeTempSensorValid === false) list.push('В режиме «Комфорт» нет показаний комнатного датчика.');
+            if (d.mqttStatus === 'Отключен') list.push('Нет связи с MQTT. Данные в умном доме могут устареть.');
+            if (d.journalSaveError) list.push('Не удалось сохранить журнал событий.');
+            if (d.settingsStoreError || d.settingsSaveError) list.push('Ошибка чтения или сохранения настроек.');
+            if (d.otaSafeMode) list.push('Контроллер в защитном режиме после обновления.');
+            if (d.updateResult && d.updateResult.hasError) list.push(d.updateResult.message || 'Ошибка обновления прошивки.');
+            return list;
+        }
+        const faultButton = document.getElementById('faultButton');
+        const faultPanel = document.getElementById('faultPanel');
+        function expandFaults(open) {
+            faultPanel.hidden = !open || faultButton.hidden;
+            faultButton.setAttribute('aria-expanded', String(!faultPanel.hidden));
+        }
+        faultButton.addEventListener('click', () => expandFaults(faultPanel.hidden));
+        document.addEventListener('keydown', e => { if (e.key === 'Escape') expandFaults(false); });
+        let lastStatusTime = Date.now();
+        function showFaults(d) {
+            const reasons = faultReasons(d);
+            const summary = reasons.join(' ');
+            if (faultButton.title === summary && faultButton.hidden === !reasons.length) return;
+            faultButton.hidden = !reasons.length;
+            faultButton.title = summary;
+            faultButton.setAttribute('aria-label', 'Предупреждения. ' + summary);
+            const ul = document.getElementById('faultReasons');
+            ul.textContent = '';
+            reasons.forEach(text => {
+                const li = document.createElement('li');
+                li.textContent = text;
+                ul.appendChild(li);
+            });
+            if (!reasons.length) expandFaults(false);
+        }
+        setInterval(() => {
+            if (Date.now() - lastStatusTime > 10000) {
+                showFaults(null);
+                document.getElementById('supplyTempValue').textContent = '--';
+            }
+        }, 2000);
+
         let statusRequestSequence = 0, lastStatusApplied = 0;
         function updateData() {
             const statusSequence = ++statusRequestSequence;
@@ -2345,6 +2421,8 @@
                     
                     if (statusSequence < lastStatusApplied) return;
                     lastStatusApplied = statusSequence;
+                    lastStatusTime = Date.now();
+                    showFaults(d);
                     // Определяем режим работы
                     const isComfortMode = (d.workMode === 1);
                     
@@ -2396,12 +2474,12 @@
                     // Обновление температуры подачи
                     const supplyTempValue = document.getElementById('supplyTempValue');
                     if (supplyTempValue) {
-                        const newValue = d.supplyTemp !== null ? d.supplyTemp.toFixed(1) : '--';
+                        const newValue = d.supplyTempValid !== false && Number.isFinite(d.supplyTemp) ? d.supplyTemp.toFixed(1) : '--';
                         if (supplyTempValue.textContent !== newValue) {
                             supplyTempValue.textContent = newValue;
                         }
                     }
-                    updateTrendArrow('supplyTempTrendArrow', d.supplyTrend);
+                    updateTrendArrow('supplyTempTrendArrow', d.supplyTempValid === false ? 0 : d.supplyTrend);
                     
                     // Обновление уставки подачи (только в режиме Авто)
                     boilerTarget.poll(d.setpoint, boilerToken, d.setpointPersisted);
@@ -2655,7 +2733,7 @@
                     const st = d.systemState || d.state || '';
                     const isOverheat = (st === 'OVERHEAT') ||
                         (d.comfortState === 'OVERHEAT') ||
-                        (d.supplyTemp != null && d.supplyTemp >= ohLimit);
+                        (d.supplyTempValid !== false && d.supplyTemp != null && d.supplyTemp >= ohLimit);
                     const bang = document.getElementById('supplyOverheatBang');
                     if (bang) bang.classList.toggle('show', !!isOverheat);
                     

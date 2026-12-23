@@ -1,0 +1,15 @@
+const fs = require('fs'), assert = require('assert'), vm = require('vm'), zlib = require('zlib');
+const html = fs.readFileSync(__dirname + '/../data/index.html','utf8').replace(/\r\n/g,'\n');
+const gz = fs.readFileSync(__dirname + '/../data/index.html.gz');
+assert.strictEqual(zlib.gunzipSync(gz).toString(), html);
+const header = fs.readFileSync(__dirname + '/../src/WebUi.h','utf8').split('PROGMEM = {')[1];
+assert.deepStrictEqual(Buffer.from(header.match(/\d+/g).map(Number)),gz);
+const src = html.slice(html.indexOf('function faultReasons('),html.indexOf('const faultButton ='));
+const reasons = vm.runInNewContext(src + '\nfaultReasons');
+assert.strictEqual(reasons({supplyTempValid:true,supplyTemp:0,mqttStatus:'Выключен'}).length,0);
+assert.strictEqual(reasons({supplyTempValid:false,supplySensorFault:true,journalSaveError:true,mqttStatus:'Отключен'}).length,3);
+assert(reasons(null)[0].includes('связи'));
+assert(reasons({supplyRecoveryStable:true})[0].includes('стабильности'));
+assert(reasons({supplyTempValid:true,supplyTemp:85,overheatTemp:77})[0].includes('Перегрев'));
+assert(reasons({supplyConfigured:false})[0].includes('не выбран'));
+console.log('PASS: embedded UI, sensor loss, recovery, multiple faults, offline, overheating');

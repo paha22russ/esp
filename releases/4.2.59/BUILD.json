@@ -1,0 +1,9 @@
+{
+  "version": "4.2.59",
+  "size": 1224464,
+  "sha256": "981c30216158938f38d03f0ebe5bdeda5717249218d6ed10ec8cfdec48b2952b",
+  "build": "SUCCESS",
+  "tests": "PASS",
+  "hardware_tested": true,
+  "hardware_scope": "Detached ESP32, USB readback, Wi-Fi, browser touch emulation with live UI, MQTT unavailable flag. No sensor, load, Android device or voice test."
+}
