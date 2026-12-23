@@ -1,0 +1,9 @@
+{
+  "version": "4.2.58",
+  "size": 1222688,
+  "sha256": "1c5bb1fea8e8549beaed3c556a2d5dd78d4026c9e1044ff29ed2165eff54a47a",
+  "build": "SUCCESS",
+  "tests": "PASS",
+  "hardware_tested": true,
+  "hardware_scope": "Detached ESP32 USB flash and readback, Wi-Fi, HTTP, MQTT, NTP, journal CRC and restart. No live boiler, sensor or relay load tests."
+}

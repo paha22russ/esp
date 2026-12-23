@@ -1,0 +1,20 @@
+#include <cassert>
+#define IRAM_ATTR
+#define portENTER_CRITICAL_ISR(x)
+#define portEXIT_CRITICAL_ISR(x)
+constexpr int PIN_ENCODER_CLK = 1, PIN_ENCODER_DT = 0;
+int pins = 3, lastEncoderState = 3, encoderQuarterSteps = 0, encoderPosition = 0;
+unsigned encoderActivity = 0;
+bool encoderLocked = false;
+int digitalRead(int bit) { return (pins >> bit) & 1; }
+unsigned millis() { return 100; }
+// PRODUCTION_FUNCTION
+void step(int value) { pins = value; encoderISR(); }
+int main() {
+  step(1); step(0); step(2); assert(encoderPosition == 0);
+  step(3); assert(encoderPosition == 1 && encoderActivity == 100);
+  step(2); step(0); step(1); step(3); assert(encoderPosition == 0);
+  step(0); step(3); assert(encoderPosition == 0);
+  encoderLocked = true;
+  step(1); step(0); step(2); step(3); assert(encoderPosition == 0);
+}

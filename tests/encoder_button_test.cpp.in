@@ -1,0 +1,39 @@
+#include <cassert>
+#include <string>
+#define portENTER_CRITICAL(x)
+#define portEXIT_CRITICAL(x)
+constexpr int LOW = 0, PIN_ENCODER_SW = 1;
+bool pressed = false, encoderLocked = false, systemEnabled = false;
+bool boilerExtinguished = false, ignitionInProgress = false, coalFeedingActive = false;
+unsigned long clockMs = 0, encoderResetGeneration = 0, encoderActivity = 0, lastButtonPress = 0;
+int ignitions = 0, feeds = 0;
+std::string systemState = "IDLE";
+struct { void println(const char*) {} } KLog;
+unsigned long millis() { return clockMs; }
+int digitalRead(int) { return !pressed; }
+void startIgnition() { ++ignitions; ignitionInProgress = true; }
+void startCoalFeeding() { ++feeds; coalFeedingActive = true; }
+void stopCoalFeeding() { coalFeedingActive = false; }
+bool isFaultStopState() { return false; }
+void logEvent(const char*,const char*) {}
+void applySystemEnable(bool,const char*) {}
+void clearSoftStopFaults(const char*) {}
+void saveSystemEnabledToEEPROM() {}
+void queueSystemEnabledMqtt() {}
+// PRODUCTION_FUNCTION
+void sample(unsigned long t, bool down) {
+  clockMs = t; pressed = down; handleEncoderButton();
+}
+int main() {
+  sample(2500,false);
+  sample(3000,true); sample(3040,false); sample(3200,false);
+  assert(!feeds && !ignitions);
+  sample(4000,true); sample(4090,true); sample(4400,false); sample(4490,false);
+  assert(feeds == 1 && !ignitions);
+  sample(5000,true); sample(5090,true); sample(8100,true); sample(8300,true);
+  sample(8400,false); sample(8500,false);
+  assert(ignitions == 1 && systemEnabled && coalFeedingActive);
+  encoderLocked = true;
+  sample(9000,true); sample(13000,true); sample(13200,false);
+  assert(ignitions == 1 && coalFeedingActive);
+}

@@ -57,7 +57,8 @@ extern "C" bool verifyRollbackLater() { return true; }
 #define EEPROM_ADDR_FAN_STATS 4400  // Статистика работы вентилятора (около 50 байт)
 
 // Версия прошивки
-#define FIRMWARE_VERSION "4.2.57"
+#define FIRMWARE_VERSION "4.2.58"
+#include "EventJournal.h"
 #include "OtaResultPolicy.h"
 #include "SettingsStore.h"
 #define DISCOVERY_UDP_PORT 4210
@@ -306,18 +307,11 @@ bool ignitionPumpHold = false;
 bool ignitionPump1Released = false;
 unsigned long ignitionPump2AtMs = 0;
 
-// Структура для логирования событий
-struct EventLogEntry {
-  uint32_t timestamp;  // Unix timestamp
-  char eventType[20];  // Тип события: "BOILER_EXTINGUISHED", "IGNITION_STARTED", "IGNITION_FAILED", "IGNITION_SUCCESS"
-  char details[50];     // Дополнительная информация
-  bool valid;           // Флаг валидности записи
-};
-
-const int EVENT_LOG_MAX_ENTRIES = 160;  // кольцо: больше места под сбои, не только вентилятор
+constexpr int EVENT_LOG_MAX_ENTRIES = journal::capacity;
+journal::Store eventStore;
+bool eventLogSaveError = false;
 EventLogEntry eventLog[EVENT_LOG_MAX_ENTRIES];
 uint8_t eventLogWriteIndex = 0;  // Индекс для записи следующей записи
-const char* EVENT_LOG_PATH = "/events.log";
 bool eventLogDirty = false;
 unsigned long lastEventLogFlush = 0;
 
@@ -1962,11 +1956,6 @@ void handleBootCountReset() {
 
 // API: Журнал событий (JSON)
 void handleEventsGet() {
-  if (eventLogDirty) {
-    saveEventLogToSpiffs();
-    eventLogDirty = false;
-    lastEventLogFlush = millis();
-  }
   DynamicJsonDocument doc(49152);
   JsonArray entries = doc.createNestedArray("entries");
   for (int i = 0; i < EVENT_LOG_MAX_ENTRIES; i++) {
@@ -2002,11 +1991,6 @@ void handleEventsGet() {
 
 // API: Журнал событий (текст для скачивания)
 void handleEventsTxt() {
-  if (eventLogDirty) {
-    saveEventLogToSpiffs();
-    eventLogDirty = false;
-    lastEventLogFlush = millis();
-  }
   String body;
   body.reserve(4096);
   body += "# Журнал событий котла\n";
@@ -2041,21 +2025,22 @@ void handleEventsClear() {
     eventLog[i].details[0] = '\0';
   }
   eventLogWriteIndex = 0;
-  eventLogDirty = false;
-  if (SPIFFS.exists(EVENT_LOG_PATH)) {
-    SPIFFS.remove(EVENT_LOG_PATH);
+  // Commit an empty generation before removing older history.
+  eventLogDirty = true;
+  saveEventLogToSpiffs();
+  if (!eventLogSaveError) {
+    if (SPIFFS.exists(journal::legacyPath) && !SPIFFS.remove(journal::legacyPath))
+      eventLogSaveError = true;
+    else
+      saveEventLogToSpiffs(); // Empty both slots, including the fallback.
   }
-  DynamicJsonDocument doc(128);
-  doc["success"] = true;
-  String response;
-  serializeJson(doc, response);
-  server.send(200, "application/json", response);
-  KLog.println("[Event] Journal cleared");
+  server.send(eventLogSaveError ? 500 : 200, "application/json",
+              eventLogSaveError ? R"({"success":false})" : R"({"success":true})");
 }
 
 // Функция логирования событий (RAM + SPIFFS, переживает сброс питания)
 void logEvent(const char* eventType, const char* details) {
-  EventLogEntry entry;
+  EventLogEntry entry = {};
   entry.timestamp = (ntpSettings.enabled && timeClient.isTimeSet()) ? timeClient.getEpochTime() : 0;
   strncpy(entry.eventType, eventType, sizeof(entry.eventType) - 1);
   entry.eventType[sizeof(entry.eventType) - 1] = '\0';
@@ -2067,116 +2052,26 @@ void logEvent(const char* eventType, const char* details) {
   eventLogWriteIndex = (eventLogWriteIndex + 1) % EVENT_LOG_MAX_ENTRIES;
   eventLogDirty = true;
   
-  // FAN_ON/OFF часто — отложенная запись; критичные события — сразу
-  bool defer = (strcmp(eventType, "FAN") == 0 || strcmp(eventType, "PUMP") == 0 ||
-                strcmp(eventType, "SETPOINT") == 0 || strcmp(eventType, "CIRC") == 0);
-  if (!defer) {
-    saveEventLogToSpiffs();
-    eventLogDirty = false;
-    lastEventLogFlush = millis();
-  }
-  
+  // Group frequent transitions and startup messages. Preserve urgent events immediately.
+  bool defer = !strcmp(eventType, "FAN") || !strcmp(eventType, "PUMP") ||
+               !strcmp(eventType, "SETPOINT") || !strcmp(eventType, "CIRC") ||
+               !strcmp(eventType, "BOOT") || !strcmp(eventType, "SETTINGS_MIGRATE");
+  if (!defer && !eventLogSaveError) saveEventLogToSpiffs();
   KLog.print("[Event] ");
   KLog.print(eventType);
   KLog.print(": ");
   KLog.println(details ? details : "");
 }
 
-// Сохранение журнала событий в SPIFFS (переживает power-cycle)
 void saveEventLogToSpiffs() {
-  if (!SPIFFS.begin(false)) {
-    return;
-  }
-  File f = SPIFFS.open(EVENT_LOG_PATH, FILE_WRITE);
-  if (!f) {
-    return;
-  }
-  for (int i = 0; i < EVENT_LOG_MAX_ENTRIES; i++) {
-    if ((i & 3) == 0) {
-      esp_task_wdt_reset();
-    }
-    int idx = (eventLogWriteIndex + i) % EVENT_LOG_MAX_ENTRIES;
-    if (!eventLog[idx].valid || eventLog[idx].eventType[0] == '\0') {
-      continue;
-    }
-    const char* human = eventLog[idx].details[0] ? eventLog[idx].details : "";
-    // timestamp и тип сохраняются: после перезагрузки журнал не превращается в «LOG без времени»
-    f.printf("%lu\t%s\t%s\n",
-             (unsigned long)eventLog[idx].timestamp,
-             eventLog[idx].eventType,
-             human);
-  }
-  f.close();
+  eventLogSaveError = !eventStore.save(SPIFFS, eventLog, eventLogWriteIndex);
+  eventLogDirty = eventLogSaveError;
+  lastEventLogFlush = millis();
 }
 
-// Загрузка журнала событий из SPIFFS
 void loadEventLogFromSpiffs() {
-  for (int i = 0; i < EVENT_LOG_MAX_ENTRIES; i++) {
-    eventLog[i].valid = false;
-    eventLog[i].timestamp = 0;
-    eventLog[i].eventType[0] = '\0';
-    eventLog[i].details[0] = '\0';
-  }
-  eventLogWriteIndex = 0;
-  
-  if (!SPIFFS.exists(EVENT_LOG_PATH)) {
-    return;
-  }
-  File f = SPIFFS.open(EVENT_LOG_PATH, FILE_READ);
-  if (!f) {
-    return;
-  }
-  
-  while (f.available()) {
-    String line = f.readStringUntil('\n');
-    line.trim();
-    if (line.length() < 3) {
-      continue;
-    }
-    int pipe = line.indexOf(" | ");
-    int t1 = line.indexOf('\t');
-    int t2 = (t1 >= 0) ? line.indexOf('\t', t1 + 1) : -1;
-    if (pipe < 0 && (t1 < 0 || t2 < 0)) {
-      continue;
-    }
-    EventLogEntry entry;
-    entry.valid = true;
-    if (pipe >= 0) {
-      entry.timestamp = 0;
-      String dt = line.substring(0, pipe);
-      dt.trim();
-      if (dt.length() >= 19 && dt.charAt(0) != '-') {
-        struct tm ti = {};
-        ti.tm_isdst = -1;
-        if (sscanf(dt.c_str(), "%d-%d-%d %d:%d:%d",
-                   &ti.tm_year, &ti.tm_mon, &ti.tm_mday,
-                   &ti.tm_hour, &ti.tm_min, &ti.tm_sec) == 6) {
-          ti.tm_year -= 1900;
-          ti.tm_mon -= 1;
-          time_t parsed = mktime(&ti);
-          if (parsed > 0) entry.timestamp = (uint32_t)parsed;
-        }
-      }
-      strncpy(entry.eventType, "LOG", sizeof(entry.eventType) - 1);
-      entry.eventType[sizeof(entry.eventType) - 1] = '\0';
-      String humanPart = line.substring(pipe + 3);
-      humanPart.trim();
-      strncpy(entry.details, humanPart.c_str(), sizeof(entry.details) - 1);
-      entry.details[sizeof(entry.details) - 1] = '\0';
-    } else {
-      entry.timestamp = (uint32_t)line.substring(0, t1).toInt();
-      String et = line.substring(t1 + 1, t2);
-      String det = line.substring(t2 + 1);
-      strncpy(entry.eventType, et.c_str(), sizeof(entry.eventType) - 1);
-      entry.eventType[sizeof(entry.eventType) - 1] = '\0';
-      strncpy(entry.details, det.c_str(), sizeof(entry.details) - 1);
-      entry.details[sizeof(entry.details) - 1] = '\0';
-    }
-    eventLog[eventLogWriteIndex] = entry;
-    eventLogWriteIndex = (eventLogWriteIndex + 1) % EVENT_LOG_MAX_ENTRIES;
-  }
-  f.close();
-  KLog.println("[Event] Journal loaded from SPIFFS");
+  eventStore.load(SPIFFS, eventLog, eventLogWriteIndex);
+  if (eventStore.recovered) Serial.println("[Journal] Damaged history, using readable records");
 }
 
 // График подачи: последние 4 часа на самом котле.
@@ -4453,6 +4348,10 @@ void handleStatus() {
   doc["supplyLastGoodAgeMs"] = uint32_t(millis() - supplyGuard.lastGood);
   doc["otaSafeMode"] = otaSafeMode;
   doc["settingsStoreError"] = settingsStoreError;
+  doc["journalRecovered"] = eventStore.recovered;
+  doc["journalSaved"] = eventStore.hasSnapshot();
+  doc["journalSaveError"] = eventLogSaveError;
+  doc["journalDirty"] = eventLogDirty;
   if (autoSettingsSaveFailed) doc["settingsSaveError"] = settingsStoreLastError;
   doc["settingsMigrationRejected"] = settingsMigrationRejected;
   if (workMode == 1) {
@@ -7457,6 +7356,8 @@ void setup() {
     logEvent("BOOT", bootHeap);
   }
   
+  if (eventLogDirty && !eventLogSaveError) saveEventLogToSpiffs();
+
   // Попытка подключения к WiFi с приоритетом
   bool wifiConnected = false;
   
@@ -7720,11 +7621,9 @@ void loop() {
   now = millis();
   serviceSupplyGuard(now);
   
-  // Отложенная запись журнала событий (FAN_ON/OFF)
-  if (eventLogDirty && (now - lastEventLogFlush > 5000UL || now < lastEventLogFlush)) {
+  if (eventLogDirty && uint32_t(millis() - lastEventLogFlush) >=
+                       (eventLogSaveError ? 30000UL : 5000UL)) {
     saveEventLogToSpiffs();
-    eventLogDirty = false;
-    lastEventLogFlush = now;
   }
   serviceChart(now);
   
