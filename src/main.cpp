@@ -57,7 +57,7 @@ extern "C" bool verifyRollbackLater() { return true; }
 #define EEPROM_ADDR_FAN_STATS 4400  // Статистика работы вентилятора (около 50 байт)
 
 // Версия прошивки
-#define FIRMWARE_VERSION "4.2.60"
+#define FIRMWARE_VERSION "4.2.61"
 #include "EventJournal.h"
 #include "OtaResultPolicy.h"
 #include "SettingsStore.h"
@@ -425,6 +425,8 @@ struct WiFiSettings {
   bool useBackup = false;  // Использовать резервный WiFi
   bool antennaTuning = false;  // Режим настройки антенны
 } wifiSettings;
+static bool wifiUsingBackup = false;
+static uint32_t wifiAttemptStarted = 0;
 
 // Настройки NTP
 struct NTPSettings {
@@ -1289,6 +1291,19 @@ static void wifiKeepRadioAwake() {
   esp_wifi_set_ps(WIFI_PS_NONE);
 }
 
+static void startWifiAttempt(bool backup) {
+  wifiUsingBackup = backup && wifiSettings.backupSSID.length();
+  const String& ssid = wifiUsingBackup ? wifiSettings.backupSSID : wifiSettings.primarySSID;
+  const String& pass = wifiUsingBackup ? wifiSettings.backupPassword : wifiSettings.primaryPassword;
+  WiFi.disconnect(false, false);
+  WiFi.mode(WIFI_STA);
+  wifiKeepRadioAwake();
+  if (ssid.length()) WiFi.begin(ssid.c_str(), pass.c_str());
+  else WiFi.begin();
+  wifiAttemptStarted = millis();
+  Serial.printf("[WiFi] trying %s profile\n", wifiUsingBackup ? "backup" : "primary");
+}
+
 static bool wifiAssociationHealthy() {
   if (WiFi.getMode() != WIFI_STA) return true;
   if (WiFi.status() != WL_CONNECTED) return false;
@@ -1296,8 +1311,6 @@ static bool wifiAssociationHealthy() {
   wifi_ap_record_t info;
   return esp_wifi_sta_get_ap_info(&info) == ESP_OK;
 }
-
-RTC_DATA_ATTR uint8_t rtcWifiChipRestarts = 0;
 
 static bool isOtaPendingVerify() {
   const esp_partition_t* running = esp_ota_get_running_partition();
@@ -1314,58 +1327,15 @@ static void otaSerialLine(const char* line) {
 }
 
 void serviceWifiLink(unsigned long now) {
-  static unsigned long unhealthySince = 0;
-  static unsigned long lastRecoverMs = 0;
-  static unsigned long healthySince = 0;
-  static uint8_t recoveries = 0;
-  static unsigned long lastProbeMs = 0;
-
-  if (updateProgress.isUpdating) return;
-  if (WiFi.getMode() != WIFI_STA) return;
-  if (now - lastProbeMs < 2000UL && lastProbeMs != 0 && now >= lastProbeMs) return;
-  lastProbeMs = now;
-
-  wifiKeepRadioAwake();
-  if (wifiAssociationHealthy()) {
-    if (healthySince == 0) healthySince = now;
-    if (now - healthySince > 300000UL) {
-      rtcWifiChipRestarts = 0;
-      recoveries = 0;
-    }
-    unhealthySince = 0;
-    return;
-  }
-  healthySince = 0;
-  if (unhealthySince == 0) unhealthySince = now;
-  unsigned long down = (now >= unhealthySince) ? (now - unhealthySince) : 0;
-  if (down < 45000UL) return;
-  if (lastRecoverMs != 0 && now >= lastRecoverMs && now - lastRecoverMs < 60000UL) return;
-
-  const String& ssid = wifiSettings.primarySSID.length() ? wifiSettings.primarySSID : wifiSettings.backupSSID;
-  const String& pass = wifiSettings.primarySSID.length() ? wifiSettings.primaryPassword : wifiSettings.backupPassword;
-  if (ssid.length() == 0) return;
-
-  lastRecoverMs = now;
-  recoveries++;
+  if (updateProgress.isUpdating || WiFi.getMode() != WIFI_STA) return;
+  if (wifiAssociationHealthy()) return;
+  if (uint32_t(now - wifiAttemptStarted) < 25000UL) return;
+  const bool hasBackup = wifiSettings.useBackup && wifiSettings.backupSSID.length();
+  const bool tryBackup = hasBackup && (!wifiUsingBackup || !wifiSettings.primarySSID.length());
   noteLoopStage("wifi");
   esp_task_wdt_reset();
-  // Пока слот PENDING_VERIFY, рестарт чипа из Wi-Fi = откат загрузчиком. Только radio reconnect.
-  if (recoveries >= 3 && rtcWifiChipRestarts < 2 && !isOtaPendingVerify()) {
-    rtcWifiChipRestarts++;
-    logEvent("WIFI", "рестарт чипа");
-    delay(200);
-    ESP.restart();
-    return;
-  }
-  if (isOtaPendingVerify() && recoveries >= 3) {
-    recoveries = 1;  // не копить до рестарта
-    otaSerialLine("[OTA] WiFi recover: chip restart deferred (PENDING_VERIFY)");
-  }
-  logEvent("WIFI", "радио перезапуск");
-  WiFi.disconnect(false, false);
-  WiFi.mode(WIFI_STA);
-  wifiKeepRadioAwake();
-  WiFi.begin(ssid.c_str(), pass.c_str());
+  startWifiAttempt(tryBackup);
+
 }
 
 // Функция подключения к WiFi с приоритетом
@@ -3144,6 +3114,7 @@ void publishMqttState() {
   doc["wifiRSSI"] = WiFi.RSSI();
   doc["wifiSSID"] = WiFi.SSID();
   doc["wifiIP"] = WiFi.localIP().toString();
+  doc["firmwareVersion"] = FIRMWARE_VERSION;
   doc["wifiMAC"] = WiFi.macAddress();
   doc["uptime"] = millis() / 1000;
   doc["freeMem"] = ESP.getFreeHeap();
@@ -3487,8 +3458,41 @@ void handleEncoder() {
 // Обработка команд через Serial для отладки энкодера (только при KOTEL_SERIAL_LOG=1)
 void handleSerialCommands() {
 #if !KOTEL_SERIAL_LOG
+  static char line[256];
+  static size_t used = 0;
+  static bool overflow = false;
   while (Serial.available() > 0) {
-    Serial.read();
+    char ch = Serial.read();
+    if (ch == '\n') {
+      line[used] = '\0';
+      if (!overflow && strncmp(line, "WIFI_BACKUP ", 12) == 0) {
+        DynamicJsonDocument doc(256);
+        if (!deserializeJson(doc, line + 12)) {
+          String ssid = doc["ssid"] | "";
+          String pass = doc["password"] | "";
+          if (ssid.length() && ssid.length() <= 32 && pass.length() >= 8 && pass.length() <= 63) {
+            WiFiSettings previous = wifiSettings;
+            wifiSettings.backupSSID = ssid;
+            wifiSettings.backupPassword = pass;
+            wifiSettings.useBackup = true;
+            saveWiFiSettingsToEEPROM();
+            if (settingsStoreLastError[0] == '\0') {
+              Serial.println("[WiFi] backup profile saved");
+              startWifiAttempt(true);
+            } else {
+              wifiSettings = previous;
+              Serial.println("[WiFi] backup profile save failed");
+            }
+          }
+        }
+      }
+      memset(line, 0, sizeof(line));
+      used = 0;
+      overflow = false;
+    } else if (ch != '\r') {
+      if (used < sizeof(line) - 1) line[used++] = ch;
+      else overflow = true;
+    }
   }
   return;
 #else
@@ -7319,30 +7323,29 @@ void setup() {
   
   if (eventLogDirty && !eventLogSaveError) saveEventLogToSpiffs();
 
-  // Попытка подключения к WiFi с приоритетом
-  bool wifiConnected = false;
-  
-  // Если есть сохраненные настройки WiFi, используем их
-  if (wifiSettings.primarySSID.length() > 0 || wifiSettings.backupSSID.length() > 0) {
-    noteLoopStage("wifi");
-    wifiConnected = connectToWiFi();
+  // Start heating control even when the network is unavailable.
+  WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+      Serial.printf("[WiFi] disconnect reason=%u\n", info.wifi_sta_disconnected.reason);
+    if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP)
+      Serial.printf("[WiFi] IP=%s RSSI=%d\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  });
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname("kotel");
+  wifiKeepRadioAwake();
+  if (wifiSettings.primarySSID.length() == 0) {
+    wifiSettings.primarySSID = wifiManager.getWiFiSSID();
+    wifiSettings.primaryPassword = wifiManager.getWiFiPass();
   }
-  
-  // Если не подключились, используем WiFiManager
-  if (!wifiConnected) {
-    wifiManager.setConfigPortalTimeout(100);
-    
-    if (!wifiManager.autoConnect("KotelAP", "kotel12345")) {
-      // PENDING_VERIFY: рестарт = откат. Остаёмся без STA, отопление важнее Wi‑Fi.
-      if (isOtaPendingVerify()) {
-        otaSerialLine("[OTA] WiFiManager timeout: continue without STA (PENDING_VERIFY)");
-        logEvent("WIFI", "AP timeout, без рестарта (OTA pending)");
-      } else {
-        delay(1000);
-        ESP.restart();
-      }
-    }
+  if (!wifiSettings.primarySSID.length() && !wifiSettings.backupSSID.length()) {
+    // The existing controller web UI serves settings on this commissioning AP.
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAP("KotelAP", "kotel12345");
+    Serial.println("[BOOT] configuration AP started");
+  } else {
+    startWifiAttempt(!wifiSettings.primarySSID.length() && wifiSettings.useBackup);
   }
+  Serial.println("[BOOT] WiFi started asynchronously");
   
   // Определение режима WiFi (STA или AP)
   bool isAPMode = (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA);
@@ -7378,8 +7381,10 @@ void setup() {
   }
   
   // Инициализация NTP (после подключения к WiFi)
-  if (!isAPMode && ntpSettings.enabled) {
-    setupNTP();
+  if (ntpSettings.enabled) {
+    timeClient.setTimeOffset(ntpSettings.timezone * 3600);
+    timeClient.setUpdateInterval(ntpSettings.updateInterval * 1000);
+    timeClient.begin();
   }
   
   // Загрузка настроек ML
@@ -7511,6 +7516,7 @@ void setup() {
   
   // Первоначальное обновление дисплея
   updateDisplay();
+  Serial.println("[BOOT] Controller ready");
   noteLoopStage("ready");
   confirmOtaIfHealthy();
 }
@@ -7529,6 +7535,13 @@ void loop() {
   confirmOtaIfHealthy();
   servicePendingSpiffs();
   serviceWifiLink(now);
+  static uint32_t lastSerialStatus = 0;
+  if (uint32_t(now - lastSerialStatus) >= 10000UL) {
+    lastSerialStatus = now;
+    Serial.printf("[LIVE] %lu wifi=%d ip=%s rssi=%d mqtt=%d temp=%.2f valid=%d fan=%d pumps=%d,%d\n",
+                  now / 1000, WiFi.status(), WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+                  mqttClient.connected(), supplyTemp, supplyAvailable(), fanState, pumpState, pump2State);
+  }
   
   // Heartbeat - счетчик итераций loop() для диагностики
   static unsigned long heartbeatCounter = 0;
@@ -7609,7 +7622,7 @@ void loop() {
   }
   
   // Обработка MQTT (неблокирующая)
-  if (mqttSettings.enabled) {
+  if (mqttSettings.enabled && WiFi.status() == WL_CONNECTED) {
     static bool mqttWasConnected = false;
     if (!mqttClient.connected()) {
       if (mqttWasConnected) {

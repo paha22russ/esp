@@ -1,0 +1,9 @@
+{
+  "version": "4.2.61",
+  "size": 1186528,
+  "sha256": "f34a4e8d76121bc1d36a3ed900405b46e2dbf5114825c11565544a9cf69ec6f1",
+  "build": "SUCCESS",
+  "tests": "Host C++ and JS tests passed; USB write verified; boot, Wi-Fi primary and backup, live web and MQTT verified",
+  "hardware_tested": true,
+  "hardware_scope": "Sensor readings and reported outputs, no independent relay/load measurements; backup configuration persisted after restart; no new OTA round trip"
+}
