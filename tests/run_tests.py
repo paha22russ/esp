@@ -59,3 +59,9 @@ with tempfile.TemporaryDirectory() as folder:
                     '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
     print('Event journal: stuck reads, torn writes, CRC, rollover and recovery: PASS')
+
+with tempfile.TemporaryDirectory() as folder:
+    exe = Path(folder) / 'temperature_filter_test.exe'
+    subprocess.run([*cxx, '-std=c++14', str(root / 'tests/temperature_filter_test.cpp'), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+    print('DS18B20 startup, retry, real heating, channel isolation, invalid samples and rollover: PASS')

@@ -1,5 +1,5 @@
 #include <Arduino.h>
-#include "SupplyGuard.h"
+#include "TemperatureFilter.h"
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <WebServer.h>
@@ -57,7 +57,7 @@ extern "C" bool verifyRollbackLater() { return true; }
 #define EEPROM_ADDR_FAN_STATS 4400  // Статистика работы вентилятора (около 50 байт)
 
 // Версия прошивки
-#define FIRMWARE_VERSION "4.2.59"
+#define FIRMWARE_VERSION "4.2.60"
 #include "EventJournal.h"
 #include "OtaResultPolicy.h"
 #include "SettingsStore.h"
@@ -145,11 +145,15 @@ DallasTemperature sensors2(&oneWire2);
 
 // Заглушки данных (заменить на реальные функции управления котлом)
 SupplyGuard supplyGuard;
-bool latestSupplySampleOk = false;
+TemperatureFilter supplyFilter, returnFilter, boilerFilter, outsideFilter;
+bool firstBusRequested = false, secondBusRequested = false;
+bool firstBusReady = false, secondBusReady = false;
+uint32_t lastConversionAt = 0;
+bool requestFreshConversion = true;
 
 // Reporting freshness is independent of the control and recovery timers.
 bool supplyAvailable() {
-  return latestSupplySampleOk && supplyGuard.seen && !supplyGuard.fault &&
+  return supplyFilter.fresh(millis()) && supplyGuard.seen && !supplyGuard.fault &&
          uint32_t(millis() - supplyGuard.lastGood) <= SupplyGuard::sampleGapMs;
 }
 bool supplyFaultApplied = false;
@@ -513,6 +517,7 @@ void forceOtaOutputs();
 void beginOtaSafeMode();
 void endOtaSafeMode();
 void updateTemperatures();
+void sensorPowerChanged();
 float getTemperatureByAddress(String address);
 void saveWiFiSettingsToEEPROM();
 void loadWiFiSettingsFromEEPROM();
@@ -608,6 +613,7 @@ void bootEnergizePumps() {
   drivePumpPin(PIN_RELAY_PUMP2, LOW);
   sensorsRelayState = true;
   digitalWrite(PIN_RELAY_SENSORS, HIGH);
+  sensorPowerChanged();
   noteLoopStage("pumps");
 }
 
@@ -651,8 +657,8 @@ void IRAM_ATTR encoderISR() {
                      (previous == 3 && current == 2) ||
                      (previous == 2 && current == 0)) ? -1 : 1;
     encoderQuarterSteps += direction;
-    // Only a complete quadrature cycle at the resting state is a step.
-    if (current == 3) {
+    // Four consecutive net edges form a detent even with a 00 resting state.
+    if (encoderQuarterSteps == 4 || encoderQuarterSteps == -4) {
       if (encoderQuarterSteps == 4 && encoderPosition < 16) ++encoderPosition;
       if (encoderQuarterSteps == -4 && encoderPosition > -16) --encoderPosition;
       encoderQuarterSteps = 0;
@@ -663,121 +669,74 @@ void IRAM_ATTR encoderISR() {
 
 // Обновление дисплея OLED
 void updateDisplay() {
+  const uint32_t now = millis();
+  const bool fresh = supplyAvailable();
+  const bool hot = systemState == "OVERHEAT" || comfortState == "OVERHEAT" ||
+    (fresh && supplyTemp >= (workMode == 1 ? comfortSettings.warningTemp : autoSettings.overheatTemp));
+  const char* mode = hot ? "ПЕРЕГРЕВ" :
+    supplyGuard.fault ? "АВАРИЯ ДАТЧИКА" :
+    systemState == "ОШИБКА_РОЗЖИГА" ? "ОШИБКА РОЗЖИГА" :
+    systemState == "HEATING_TIMEOUT" ? "ДОЛГИЙ НАГРЕВ" :
+    systemState == "COAL_BURNED" ? "УГОЛЬ ПРОГОРЕЛ" :
+    !sensorsRelayState ? "СБРОС ДАТЧИКОВ" :
+    !fresh ? "ЖДУ ДАТЧИК" :
+    coalFeedingActive ? "ПОДБРОС" :
+    ignitionInProgress ? "РОЗЖИГ" :
+    boilerExtinguished || systemState == "КОТЕЛ_ПОГАС" ? "КОТЕЛ ПОГАС" :
+    systemState == "HIGH_TEMP" ? "ВЫСОКАЯ ТЕМП." :
+    !systemEnabled ? "ВЫКЛЮЧЕН" : fanState ? "НАГРЕВ" :
+    workMode == 1 ? "КОМФОРТ" : "ОЖИДАНИЕ";
   u8g2.clearBuffer();
-  unsigned long now = millis();
-  bool extinguishedScreen = boilerExtinguished || systemState == "КОТЕЛ_ПОГАС" || systemState == "ОШИБКА_РОЗЖИГА";
-  
-  // Температура подачи (крупным шрифтом)
+  const auto small = u8g2_font_5x8_t_cyrillic;
+  u8g2.setFont(small);
+  u8g2.drawUTF8(2, 8, "ПОДАЧА");
+  u8g2.drawUTF8(78, 8, "УСТАВКА");
+  u8g2.drawVLine(71, 0, 32);
+  if (encoderLocked) {
+    u8g2.drawFrame(118, 4, 8, 6);
+    u8g2.drawFrame(120, 1, 4, 4);
+  }
+  char value[16] = "--";
+  if (fresh) snprintf(value, sizeof(value), "%.1f", supplyTemp);
   u8g2.setFont(u8g2_font_ncenB14_tr);
-  char tempStr[16];
-  if (supplyTemp > 0) {
-    snprintf(tempStr, sizeof(tempStr), "%.1f°C", supplyTemp);
-  } else {
-    strcpy(tempStr, "--°C");
-  }
-  u8g2.drawStr(0, 20, tempStr);
-  
-  if (extinguishedScreen) {
-    // Мигание статуса погасания (~2 раза/сек)
-    bool blinkOn = ((now / 400) % 2) == 0;
-    if (blinkOn) {
-      u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-      if (systemState == "ОШИБКА_РОЗЖИГА") {
-        u8g2.drawUTF8(0, 40, "ОШИБКА РОЗЖИГА");
-      } else {
-        u8g2.drawUTF8(0, 40, "КОТЕЛ ПОГАС");
-      }
-    }
-    // Подсказка: нажмите энкодер для розжига
-    u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-    u8g2.drawUTF8(0, 54, "Нажмите для старта");
-    u8g2.setFont(u8g2_font_5x8_t_cyrillic);
-    u8g2.drawUTF8(0, 64, systemEnabled ? "Система ВКЛ" : "Система ВЫКЛ");
-    u8g2.sendBuffer();
-    return;
-  }
-  
-  // Уставка (меньшим шрифтом)
+  u8g2.drawStr(1, 30, value);
+  u8g2.drawCircle(4 + u8g2.getStrWidth(value), 16, 2);
+  snprintf(value, sizeof(value), "%.1f", setpoint);
   u8g2.setFont(u8g2_font_ncenB10_tr);
-  char setpointStr[16];
-  snprintf(setpointStr, sizeof(setpointStr), "Уст: %.1f°C", setpoint);
-  u8g2.drawStr(0, 40, setpointStr);
-  
-  // Статус подброса угля / розжига / время
-  if (ignitionInProgress || systemState == "РОЗЖИГ") {
-    u8g2.setFont(u8g2_font_ncenB10_tr);
-    unsigned long elapsed = (now >= ignitionStartTime) ? (now - ignitionStartTime) : (ULONG_MAX - ignitionStartTime + now);
-    char ignitionStr[20];
-    snprintf(ignitionStr, sizeof(ignitionStr), "РОЗЖИГ %luм", elapsed / 60000);
-    u8g2.drawStr(0, 55, ignitionStr);
-  } else if (coalFeedingActive) {
-    int remaining = getCoalFeedingRemainingSeconds();
-    int minutes = remaining / 60;
-    int seconds = remaining % 60;
-    char coalStr[20];
-    snprintf(coalStr, sizeof(coalStr), "Уголь: %02d:%02d", minutes, seconds);
-    u8g2.drawStr(0, 55, coalStr);
-  } else {
-    if (ntpSettings.enabled && timeClient.isTimeSet()) {
-      timeClient.update();
-      unsigned long epochTime = timeClient.getEpochTime();
-      time_t rawTime = epochTime;
-      struct tm *timeinfo = localtime(&rawTime);
-      if (timeinfo != NULL) {
-        char timeStr[20];
-        snprintf(timeStr, sizeof(timeStr), "%02d:%02d:%02d",
-                 timeinfo->tm_hour, timeinfo->tm_min, timeinfo->tm_sec);
-        u8g2.drawStr(0, 55, timeStr);
-      }
-    }
+  u8g2.drawStr(78, 28, value);
+  u8g2.drawCircle(81 + u8g2.getStrWidth(value), 18, 2);
+  u8g2.drawHLine(0, 34, 128);
+  u8g2.setFont(small);
+  // Two rotor positions, advanced only while the actual fan output is on.
+  u8g2.drawCircle(7, 42, 5);
+  if (fanState && (now / 350) % 2) {
+    u8g2.drawLine(4,39,10,45); u8g2.drawLine(4,45,10,39);
+  } else if (fanState) {
+    u8g2.drawHLine(3,42,9); u8g2.drawVLine(7,38,9);
   }
-  
-  // Нижняя строка: состояние системы и активный таймер
-  u8g2.setFont(u8g2_font_6x10_tr);
-  String bottomLine = "";
-  
-  if (ignitionInProgress && ignitionStartTime > 0) {
-    unsigned long elapsed = (now >= ignitionStartTime) ? (now - ignitionStartTime) : (ULONG_MAX - ignitionStartTime + now);
-    unsigned long minutes = elapsed / 60000;
-    unsigned long seconds = (elapsed % 60000) / 1000;
-    char timerStr[16];
-    snprintf(timerStr, sizeof(timerStr), "Розж:%lu:%02lu", minutes, seconds);
-    bottomLine = String(timerStr);
-  } else if (coalFeedingActive && coalFeedingStartTime > 0) {
-    unsigned long elapsed = (now >= coalFeedingStartTime) ? (now - coalFeedingStartTime) : (ULONG_MAX - coalFeedingStartTime + now);
-    unsigned long remaining = (COAL_FEEDING_DURATION > elapsed) ? (COAL_FEEDING_DURATION - elapsed) : 0;
-    unsigned long minutes = remaining / 60000;
-    unsigned long seconds = (remaining % 60000) / 1000;
-    char timerStr[16];
-    snprintf(timerStr, sizeof(timerStr), "Уголь:%lu:%02lu", minutes, seconds);
-    bottomLine = String(timerStr);
-  } else if (fanStartTime > 0 && fanState) {
-    unsigned long elapsed = (now >= fanStartTime) ? (now - fanStartTime) : (ULONG_MAX - fanStartTime + now);
-    unsigned long minutes = elapsed / 60000;
-    unsigned long seconds = (elapsed % 60000) / 1000;
-    char timerStr[16];
-    snprintf(timerStr, sizeof(timerStr), "Вент:%lu:%02lu", minutes, seconds);
-    bottomLine = String(timerStr);
-  } else {
-    if (systemState.length() > 0) {
-      String stateDisplay = systemState;
-      if (stateDisplay == "HEATING_TIMEOUT") stateDisplay = "ТАЙМАУТ";
-      else if (stateDisplay == "COAL_BURNED") stateDisplay = "ПРОГОРЕЛ";
-      else if (stateDisplay == "HIGH_TEMP") stateDisplay = "ВЫСОКАЯ";
-      bottomLine = stateDisplay;
-    } else {
-      bottomLine = systemEnabled ? "РАБОТА" : "СТОП";
-    }
+  u8g2.drawUTF8(16, 45, fanState ? "ВЕНТ ВКЛ" : "ВЕНТ ВЫКЛ");
+  for (int i = 0; i < 2; ++i) {
+    int x = 76 + 28 * i;
+    if (i ? pump2State : pumpState) u8g2.drawDisc(x,42,4);
+    else u8g2.drawCircle(x,42,4);
+    u8g2.drawUTF8(x+7,45,i ? "Н2" : "Н1");
   }
-  
-  if (bottomLine.length() > 16) {
-    bottomLine = bottomLine.substring(0, 16);
+  char clock[18] = "--:--";
+  if (coalFeedingActive || ignitionInProgress) {
+    unsigned long sec = coalFeedingActive ? getCoalFeedingRemainingSeconds() :
+      uint32_t(now - ignitionStartTime) / 1000;
+    snprintf(clock, sizeof(clock), "%02lu:%02lu", sec / 60, sec % 60);
+  } else if (ntpSettings.enabled && timeClient.isTimeSet()) {
+    snprintf(clock, sizeof(clock), "%02d:%02d", timeClient.getHours(), timeClient.getMinutes());
   }
-  
-  u8g2.drawStr(0, 64, bottomLine.c_str());
-  
+  u8g2.drawBox(0, 50, 128, 14);
+  u8g2.setDrawColor(0);
+  u8g2.drawUTF8(3, 60, mode);
+  u8g2.drawStr(125 - u8g2.getStrWidth(clock),60,clock);
+  u8g2.setDrawColor(1);
   u8g2.sendBuffer();
 }
+
 
 // Функция получения температуры по адресу датчика (проверяет обе шины)
 float getTemperatureByAddress(String address) {
@@ -793,7 +752,7 @@ float getTemperatureByAddress(String address) {
   }
   
   // Проверяем первую шину
-  if (sensors1.validAddress(deviceAddress)) {
+  if (firstBusRequested && sensors1.validAddress(deviceAddress)) {
     float temp = sensors1.getTempC(deviceAddress);
     if (temp != DEVICE_DISCONNECTED_C && temp != -127.0) {
       return temp;
@@ -801,7 +760,7 @@ float getTemperatureByAddress(String address) {
   }
   
   // Проверяем вторую шину
-  if (sensors2.validAddress(deviceAddress)) {
+  if (secondBusRequested && sensors2.validAddress(deviceAddress)) {
     float temp = sensors2.getTempC(deviceAddress);
     if (temp != DEVICE_DISCONNECTED_C && temp != -127.0) {
       return temp;
@@ -885,122 +844,71 @@ int getTemperatureTrend(TemperatureHistory* history) {
   return 0; // Стабильно
 }
 
-// Обновление температур с датчиков (работает с двумя шинами) - АСИНХРОННОЕ
+// Cancelling a conversion never extends the safety watchdog.
+void sensorPowerChanged() {
+  tempRequestPending = false;
+  requestFreshConversion = true;
+  firstBusReady = secondBusReady = false;
+  supplyFilter = returnFilter = boilerFilter = outsideFilter = TemperatureFilter{};
+  supplyGuard.sample(millis(), DEVICE_DISCONNECTED_C, false);
+}
+
 void updateTemperatures() {
-  unsigned long now = millis();
-  
-  // Если запрос еще не отправлен, отправляем его
+  if (!sensorsRelayState) return;
   if (!tempRequestPending) {
-    // Запрашиваем температуру с обеих шин
-    if (sensors1.getDeviceCount() > 0) {
-      sensors1.requestTemperatures();
-    }
-    if (sensors2.getDeviceCount() > 0) {
-      sensors2.requestTemperatures();
-    }
-    
+    // Device counts can be stale after a power cycle. Broadcast on both buses.
+    requestFreshConversion = false;
+    firstBusRequested = oneWire1.reset() != 0;
+    secondBusRequested = oneWire2.reset() != 0;
+    if (firstBusRequested) sensors1.requestTemperatures();
+    if (secondBusRequested) sensors2.requestTemperatures();
+    tempRequestTime = millis();
     tempRequestPending = true;
-    tempRequestTime = now;
-    return; // Выходим, ждем конвертации в следующем цикле
+    return;
   }
-  
-  // Если запрос отправлен, проверяем, прошло ли достаточно времени для конвертации
-  if (tempRequestPending) {
-    // Защита от переполнения millis()
-    unsigned long elapsed = (now >= tempRequestTime) ? (now - tempRequestTime) : (ULONG_MAX - tempRequestTime + now);
-    
-    if (elapsed >= TEMP_CONVERSION_DELAY) {
-      // Время конвертации прошло, читаем температуры
-      if (sensorMapping.supply.length() == 16) {
-        float temp = getTemperatureByAddress(sensorMapping.supply);
-        latestSupplySampleOk = SupplyGuard::validReading(temp);
-        supplyGuard.sample(now, temp, temp != DEVICE_DISCONNECTED_C);
-        if (temp != DEVICE_DISCONNECTED_C && temp != -127.0) {
-          // Принимаем корректный результат преобразования во всём диапазоне датчика
-          if (SupplyGuard::validReading(temp)) {
-            // Валидное показание (включая отрицательные) - обновляем время
-            lastValidSupplyTempTime = now;
-            supplyTemp = temp;
-            addToHistory(&supplyHistory, temp);
-          } else {
-            // Некорректное показание: не подменяем последнюю температуру
-            if (lastValidSupplyTempTime == 0) {
-              lastValidSupplyTempTime = now;  // Первое показание - устанавливаем время
-            }
-          }
-        }
-      }
-      
-      if (sensorMapping.return_sensor.length() == 16) {
-        float temp = getTemperatureByAddress(sensorMapping.return_sensor);
-        if (temp != DEVICE_DISCONNECTED_C && temp != -127.0) {
-          // Принимаем корректный результат преобразования во всём диапазоне датчика
-          if (SupplyGuard::validReading(temp)) {
-            // Валидное показание (включая отрицательные) - обновляем время
-            lastValidReturnTempTime = now;
-            // Для датчика обратки - базовая защита от помех (только очень большие скачки)
-            // Принимаем значение если оно первое или изменение не слишком большое
-            if (returnTemp == 0.0 || abs(temp - returnTemp) < TEMP_NOISE_THRESHOLD * 2 || abs(temp - returnTemp) < 10.0) {
-              returnTemp = temp;
-              addToHistory(&returnHistory, temp);
-            }
-          } else {
-            // Некорректное показание: не подменяем последнюю температуру
-            if (lastValidReturnTempTime == 0) {
-              lastValidReturnTempTime = now;  // Первое показание - устанавливаем время
-            }
-          }
-        }
-      }
-      
-      if (sensorMapping.boiler.length() == 16) {
-        float temp = getTemperatureByAddress(sensorMapping.boiler);
-        if (temp != DEVICE_DISCONNECTED_C && temp != -127.0) {
-          // Принимаем корректный результат преобразования во всём диапазоне датчика
-          if (SupplyGuard::validReading(temp)) {
-            // Валидное показание (включая отрицательные) - обновляем время
-            lastValidBoilerTempTime = now;
-            boilerTemp = temp;
-            addToHistory(&boilerHistory, temp);
-          } else {
-            // Некорректное показание: не подменяем последнюю температуру
-            if (lastValidBoilerTempTime == 0) {
-              lastValidBoilerTempTime = now;  // Первое показание - устанавливаем время
-            }
-          }
-        }
-      }
-      
-      if (sensorMapping.outside.length() == 16) {
-        float temp = getTemperatureByAddress(sensorMapping.outside);
-        if (temp != DEVICE_DISCONNECTED_C && temp != -127.0) {
-          // Для датчика улицы также принимаем весь физический диапазон
-          if (SupplyGuard::validReading(temp)) {
-            // Валидное показание (включая 0°C) - обновляем время
-            lastValidOutdoorTempTime = now;
-            outdoorTemp = temp;
-            addToHistory(&outdoorHistory, temp);
-          } else {
-            // Некорректное показание: ждём восстановления связи
-            if (lastValidOutdoorTempTime == 0) {
-              lastValidOutdoorTempTime = now;  // Первое показание - устанавливаем время
-            }
-          }
-        }
-      }
-      
-      // Сбрасываем флаг для следующего запроса
-      tempRequestPending = false;
+  uint32_t now = millis();
+  if (uint32_t(now - tempRequestTime) < TEMP_CONVERSION_DELAY) return;
+  tempRequestPending = false;
+  // Check both buses before the first scratchpad read resets either bus.
+  if (firstBusRequested && !sensors1.isParasitePowerMode())
+    firstBusRequested = sensors1.isConversionComplete();
+  if (secondBusRequested && !sensors2.isParasitePowerMode())
+    secondBusRequested = sensors2.isConversionComplete();
+
+  firstBusReady = firstBusRequested;
+  secondBusReady = secondBusRequested;
+  lastConversionAt = now;
+  auto readChannel = [&](const String& address, TemperatureFilter& filter,
+                         float& target, unsigned long& stamp, TemperatureHistory& history) {
+    float raw = getTemperatureByAddress(address);
+    if (!filter.accept(now, raw)) {
+      if (filter.pending85) requestFreshConversion = true;
+      return false;
     }
-  }
+    // A previous power-on value must not permanently pin the return temperature.
+    // Trend filtering is independent of the actual reading.
+    target = raw;
+    stamp = now;
+    addToHistory(&history, raw);
+    return true;
+  };
+  bool ok = readChannel(sensorMapping.supply, supplyFilter, supplyTemp,
+                        lastValidSupplyTempTime, supplyHistory);
+  supplyGuard.sample(now, supplyTemp, ok);
+  readChannel(sensorMapping.return_sensor, returnFilter, returnTemp,
+              lastValidReturnTempTime, returnHistory);
+  readChannel(sensorMapping.boiler, boilerFilter, boilerTemp,
+              lastValidBoilerTempTime, boilerHistory);
+  readChannel(sensorMapping.outside, outsideFilter, outdoorTemp,
+              lastValidOutdoorTempTime, outdoorHistory);
 }
 
 // Проверка зависания датчиков (0 или 85 градусов) и автоматический сброс питания
 void checkSensorsFreeze() {
   unsigned long now = millis();
   
-  // Если идет автоматический сброс, не проверяем зависание
-  if (sensorsAutoResetInProgress) {
+  // Не запускаем второй сброс во время ручного отключения.
+  if (!sensorsRelayState || sensorsAutoResetInProgress) {
     return;
   }
   
@@ -1057,6 +965,7 @@ void checkSensorsFreeze() {
     sensorsRelayState = false;
     int sensorsLevel = relaySettings.sensorsOffIsLow ? LOW : HIGH;
     digitalWrite(PIN_RELAY_SENSORS, sensorsLevel);
+    sensorPowerChanged();
     sensorsAutoResetInProgress = true;
     sensorsAutoResetStartTime = now;
     // Сбрасываем таймеры валидных показаний
@@ -1079,6 +988,7 @@ void checkSensorsDetection() {
       // Время сброса прошло, включаем реле обратно
       sensorsRelayState = true;
       digitalWrite(PIN_RELAY_SENSORS, HIGH);
+      sensorPowerChanged();
       sensorsAutoResetInProgress = false;
       lastSensorsDetectedTime = now;  // Сбрасываем таймер после сброса
       KLog.println("[Авто-сброс датчиков] Реле включено после автоматического сброса");
@@ -1086,6 +996,7 @@ void checkSensorsDetection() {
     return;  // Во время сброса не проверяем обнаружение
   }
   
+  if (!sensorsRelayState) return;
   // Проверяем обнаружение датчиков (периодически, не каждый цикл)
   static unsigned long lastDetectionCheck = 0;
   // Полный поиск OneWire глушит прерывания и рядом с Wi-Fi роняет сторожевой таймер.
@@ -1097,6 +1008,8 @@ void checkSensorsDetection() {
     if (count1 + count2 == 0) {
       noteLoopStage("scan");
       esp_task_wdt_reset();
+      tempRequestPending = false;
+      requestFreshConversion = true;
       sensors1.begin();
       sensors2.begin();
       sensors1.setWaitForConversion(false);
@@ -1124,6 +1037,7 @@ void checkSensorsDetection() {
           sensorsRelayState = false;
           int sensorsLevel = relaySettings.sensorsOffIsLow ? LOW : HIGH;
           digitalWrite(PIN_RELAY_SENSORS, sensorsLevel);
+          sensorPowerChanged();
           sensorsAutoResetInProgress = true;
           sensorsAutoResetStartTime = now;
         }
@@ -2208,7 +2122,7 @@ void serviceChart(unsigned long now) {
   if (since >= 5000UL) {
     lastTry = now;
     uint32_t utc = chartUtc();
-    if (utc != 0 && isSupplyTempValid()) {
+    if (utc != 0 && supplyAvailable()) {
       uint32_t slot = utc / CHART_STEP_SEC;
       if (slot != lastChartSlot) {
         float temp = supplyTemp;
@@ -3030,6 +2944,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       sensorsRelayState = false;
       int sensorsLevel = relaySettings.sensorsOffIsLow ? LOW : HIGH;
       digitalWrite(PIN_RELAY_SENSORS, sensorsLevel);
+      sensorPowerChanged();
       sensorsResetPending = true;
       sensorsResetStartTime = millis();
       KLog.println("[MQTT] Sensors reset command received");
@@ -3038,6 +2953,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       sensorsRelayState = false;
       int sensorsLevel = relaySettings.sensorsOffIsLow ? LOW : HIGH;
       digitalWrite(PIN_RELAY_SENSORS, sensorsLevel);
+      sensorPowerChanged();
       sensorsResetPending = false;
       KLog.println("[MQTT] Sensors relay off command received");
     }
@@ -3193,6 +3109,20 @@ bool mqttConnect() {
   }
 }
 
+void writeTemperatures(JsonDocument& doc) {
+  const uint32_t now = millis();
+  const bool available = supplyAvailable();
+  doc["supplyTempValid"] = available;
+  if (available) doc["supplyTemp"] = supplyTemp;
+  else doc["supplyTemp"] = nullptr;
+  if (returnFilter.fresh(now)) doc["returnTemp"] = returnTemp;
+  else doc["returnTemp"] = nullptr;
+  if (boilerFilter.fresh(now)) doc["boilerTemp"] = boilerTemp;
+  else doc["boilerTemp"] = nullptr;
+  if (outsideFilter.fresh(now)) doc["outdoorTemp"] = outdoorTemp;
+  else doc["outdoorTemp"] = nullptr;
+}
+
 void publishMqttState() {
   if (!mqttSettings.enabled || !mqttClient.connected()) {
     return;
@@ -3200,12 +3130,7 @@ void publishMqttState() {
   
   // Полный JSON со всеми данными
   DynamicJsonDocument doc(2048);
-  doc["supplyTempValid"] = supplyAvailable();
-  if (supplyAvailable()) doc["supplyTemp"] = supplyTemp;
-  else doc["supplyTemp"] = nullptr;
-  doc["returnTemp"] = returnTemp;
-  doc["boilerTemp"] = boilerTemp;
-  doc["outdoorTemp"] = outdoorTemp;
+  writeTemperatures(doc);
   doc["homeTemp"] = homeTemp;  // Температура в доме (от ESP01)
   doc["setpoint"] = setpoint;
   doc["fan"] = fanState;
@@ -3267,13 +3192,13 @@ void publishMqttSimple() {
   if (available) {
     mqttClient.publish(tempTopic.c_str(), String(supplyTemp, 1).c_str(), false);
   }
-  if (returnTemp > 0) {
+  if (returnFilter.fresh(millis()) && returnTemp > 0) {
     mqttClient.publish(returnTempTopic.c_str(), String(returnTemp, 1).c_str(), false);
   }
-  if (boilerTemp > 0) {
+  if (boilerFilter.fresh(millis()) && boilerTemp > 0) {
     mqttClient.publish(boilerTempTopic.c_str(), String(boilerTemp, 1).c_str(), false);
   }
-  if (outdoorTemp > -50.0 && outdoorTemp < 150.0) {  // Валидный диапазон для уличной температуры
+  if (outsideFilter.fresh(millis()) && outdoorTemp > -50.0 && outdoorTemp < 150.0) {  // Валидный диапазон для уличной температуры
     mqttClient.publish(outdoorTempTopic.c_str(), String(outdoorTemp, 1).c_str(), false);
   }
   if (homeTemp > 0 && homeTemp < 50.0) {  // Валидный диапазон для домашней температуры
@@ -3326,12 +3251,10 @@ void publishMqttML() {
   DynamicJsonDocument doc(3072);  // Увеличенный размер для всех данных
   
   // 1. Температуры
-  doc["supplyTemp"] = supplyTemp;
-  doc["returnTemp"] = returnTemp;
-  doc["boilerTemp"] = boilerTemp;
-  doc["outdoorTemp"] = outdoorTemp;
+  writeTemperatures(doc);
   doc["homeTemp"] = homeTemp;  // Температура в доме (от ESP01)
-  doc["tempDiff"] = tempDiff;  // Единственное вычисление - разница температур
+  if (supplyAvailable() && returnFilter.fresh(millis())) doc["tempDiff"] = tempDiff;
+  else doc["tempDiff"] = nullptr;  // Единственное вычисление - разница температур
   
   // 2. Состояния устройств
   doc["fan"] = fanState;
@@ -4334,10 +4257,7 @@ void handleWebInterface() {
 void handleStatus() {
   DynamicJsonDocument doc(3072);
   doc["encoderLocked"] = encoderLocked;
-  doc["supplyTemp"] = supplyTemp;
-  doc["returnTemp"] = returnTemp;
-  doc["boilerTemp"] = boilerTemp;
-  doc["outdoorTemp"] = outdoorTemp;
+  writeTemperatures(doc);
   doc["hysteresis"] = autoSettings.hysteresis;
   doc["homeTemp"] = homeTemp;  // Температура в доме (от ESP01)
   doc["setpoint"] = setpoint;
@@ -4354,7 +4274,7 @@ void handleStatus() {
   doc["workModeName"] = (workMode == 0) ? "Авто" : "Комфорт";
   doc["homeTempSensorValid"] = isHomeTempSensorValid(millis());  // Статус датчика температуры дома
   doc["homeTempSensorLWTOnline"] = homeTempSensorLWTOnline;  // LWT статус датчика (online/offline)
-  doc["supplyTempValid"] = supplyAvailable();
+  doc["sensorsRestarting"] = !sensorsRelayState || supplyFilter.pending85;
   doc["supplyConfigured"] = sensorMapping.supply.length() == 16;
   doc["overheatTemp"] = workMode == 1 ? comfortSettings.warningTemp : autoSettings.overheatTemp;
   doc["supplySensorFault"] = supplyGuard.fault;
@@ -4396,7 +4316,7 @@ void handleStatus() {
   doc["pumpCoastActive"] = pumpCoastActive;
   
   // Предупреждение о низкой температуре обратки
-  bool lowReturnTemp = (pumpState && returnTemp > 0 && returnTemp < 40.0);
+  bool lowReturnTemp = (pumpState && returnFilter.fresh(millis()) && returnTemp > 0 && returnTemp < 40.0);
   doc["lowReturnTemp"] = lowReturnTemp;
   
   // Предупреждение о прогорании угля
@@ -4645,12 +4565,13 @@ void handleControl() {
       // Управление реле датчиков с учетом логики (обратная логика вентилятора)
       int sensorsLevel = state ? HIGH : (relaySettings.sensorsOffIsLow ? LOW : HIGH);
       digitalWrite(PIN_RELAY_SENSORS, sensorsLevel);
+      sensorPowerChanged();
       KLog.print("[Реле датчиков] ");
       KLog.print(state ? "ВКЛ (HIGH)" : "ВЫКЛ (");
       KLog.print(relaySettings.sensorsOffIsLow ? "LOW" : "HIGH");
       KLog.println(")");
       
-      // Если выключили реле датчиков, планируем автоматическое включение через 500мс для сброса ошибки
+      // Автоматическое включение после SENSORS_RESET_DELAY
       if (!state) {
         sensorsResetPending = true;
         sensorsResetStartTime = millis();
@@ -5180,6 +5101,8 @@ void resetAllTimers() {
   lastValidBoilerTempTime = 0;
   lastValidOutdoorTempTime = 0;
   tempRequestTime = 0;
+  tempRequestPending = false;
+  requestFreshConversion = true;
   lastPumpRunTime = 0;
   coalBurnedCheckStart = 0;
   wifiScanStartTime = 0;
@@ -5538,7 +5461,22 @@ void handleWiFiReset() {
 }
 
 // API: Сканирование датчиков (обе шины)
+// Scanning must not restart a conversion or return an unconverted scratchpad.
+float scannedTemperature(const String& addr, DallasTemperature& bus, const DeviceAddress rom, bool ready) {
+  uint32_t now = millis();
+  if (addr.equalsIgnoreCase(sensorMapping.supply)) return supplyAvailable() ? supplyTemp : DEVICE_DISCONNECTED_C;
+  if (addr.equalsIgnoreCase(sensorMapping.return_sensor)) return returnFilter.fresh(now) ? returnTemp : DEVICE_DISCONNECTED_C;
+  if (addr.equalsIgnoreCase(sensorMapping.boiler)) return boilerFilter.fresh(now) ? boilerTemp : DEVICE_DISCONNECTED_C;
+  if (addr.equalsIgnoreCase(sensorMapping.outside)) return outsideFilter.fresh(now) ? outdoorTemp : DEVICE_DISCONNECTED_C;
+  // Unmapped devices have no confirmation history. Never use a default value.
+  if (!ready || uint32_t(now - lastConversionAt) > SupplyGuard::sampleGapMs) return DEVICE_DISCONNECTED_C;
+  float temp = bus.getTempC(rom);
+  return temp == 85.0f ? DEVICE_DISCONNECTED_C : temp;
+}
+
 void handleSensorsScan() {
+  tempRequestPending = false;
+  requestFreshConversion = true;
   KLog.println("Сканирование датчиков DS18B20 на обеих шинах...");
   
   DynamicJsonDocument doc(2048);
@@ -5570,12 +5508,10 @@ void handleSensorsScan() {
         sensor["bus"] = 1;  // Номер шины
         sensor["pin"] = PIN_DS18B20_1;
         
-        sensors1.requestTemperatures();
-        float temp = sensors1.getTempC(deviceAddress);
+        float temp = scannedTemperature(addressStr, sensors1, deviceAddress, firstBusReady);
         
-        if (temp != DEVICE_DISCONNECTED_C && temp != -127.0) {
-          sensor["temperature"] = temp;
-        }
+        if (SupplyGuard::validReading(temp)) sensor["temperature"] = temp;
+        else sensor["temperature"] = nullptr;
         
         KLog.print("  Датчик ");
         KLog.print(i);
@@ -5613,12 +5549,10 @@ void handleSensorsScan() {
         sensor["bus"] = 2;  // Номер шины
         sensor["pin"] = PIN_DS18B20_2;
         
-        sensors2.requestTemperatures();
-        float temp = sensors2.getTempC(deviceAddress);
+        float temp = scannedTemperature(addressStr, sensors2, deviceAddress, secondBusReady);
         
-        if (temp != DEVICE_DISCONNECTED_C && temp != -127.0) {
-          sensor["temperature"] = temp;
-        }
+        if (SupplyGuard::validReading(temp)) sensor["temperature"] = temp;
+        else sensor["temperature"] = nullptr;
         
         KLog.print("  Датчик ");
         KLog.print(i);
@@ -5678,6 +5612,7 @@ void handleSensorsMappingPost() {
     // Сбрасываем таймеры и значения для измененных датчиков
     unsigned long now = millis();
     if (sensorMapping.supply != oldSupply) {
+      supplyFilter = TemperatureFilter{};
       lastValidSupplyTempTime = 0;
       supplyTemp = 0.0;
       supplyGuard.sample(millis(), 0, false);
@@ -5686,16 +5621,19 @@ void handleSensorsMappingPost() {
       KLog.println("[Привязка датчиков] Сброшен датчик подачи");
     }
     if (sensorMapping.return_sensor != oldReturn) {
+      returnFilter = TemperatureFilter{};
       lastValidReturnTempTime = 0;
       returnTemp = 0.0;
       KLog.println("[Привязка датчиков] Сброшен датчик обратки");
     }
     if (sensorMapping.boiler != oldBoiler) {
+      boilerFilter = TemperatureFilter{};
       lastValidBoilerTempTime = 0;
       boilerTemp = 0.0;
       KLog.println("[Привязка датчиков] Сброшен датчик котельной");
     }
     if (sensorMapping.outside != oldOutside) {
+      outsideFilter = TemperatureFilter{};
       lastValidOutdoorTempTime = 0;
       outdoorTemp = 0.0;
       KLog.println("[Привязка датчиков] Сброшен датчик улицы");
@@ -7156,6 +7094,7 @@ void handleReboot() {
 
 // API: Управление подбросом угля
 void handleEncoderLock() {
+  server.sendHeader("Cache-Control", "no-store");
   if (server.method() == HTTP_POST) {
     DynamicJsonDocument request(128);
     if (deserializeJson(request, server.arg("plain")) || !request["locked"].is<bool>()) {
@@ -7163,10 +7102,9 @@ void handleEncoderLock() {
     }
     bool desired = request["locked"].as<bool>();
     if (desired != encoderLocked) {
-      Preferences prefs;
-      bool saved = prefs.begin("encoder", false);
-      if (saved) { saved = prefs.putBool("locked", desired) == 1; prefs.end(); }
-      if (!saved) { server.send(500, "application/json", "{\"error\":\"save failed\"}"); return; }
+      if (!writeSettingsJson("encoder", desired ? "{\"locked\":true}" : "{\"locked\":false}")) {
+        server.send(500, "application/json", "{\"error\":\"save failed\"}"); return;
+      }
       portENTER_CRITICAL(&encoderMux);
       encoderLocked = desired;
       encoderPosition = 0; encoderQuarterSteps = 0;
@@ -7248,6 +7186,7 @@ void setup() {
   // Реле датчиков по умолчанию включено (питание датчиков)
   sensorsRelayState = true;
   digitalWrite(PIN_RELAY_SENSORS, HIGH);
+  sensorPowerChanged();
   lastSensorsDetectedTime = millis();  // Инициализируем время обнаружения при старте
   // Инициализируем время валидных показаний при старте
   unsigned long startupTime = millis();
@@ -7267,11 +7206,7 @@ void setup() {
   lastEncoderState = (initialClk << 1) | initialDt;
   lastValidEncoderState = lastEncoderState;
   
-  Preferences encoderPrefs;
-  if (encoderPrefs.begin("encoder", true)) {
-    encoderLocked = encoderPrefs.getBool("locked", true);
-    encoderPrefs.end();
-  }
+  // Keep the ISR locked until the persisted choice has been loaded.
   encoderActivity = millis();
   // Настройка прерывания для энкодера (на оба пина)
   // Используем CHANGE для отслеживания всех изменений
@@ -7314,6 +7249,18 @@ void setup() {
 
   // Migrate all JSON sections before legacy counters can overwrite overlapping data.
   initializeSettingsStore();
+  // 4.2.60 starts unlocked. Subsequent explicit locks survive OTA and reboot.
+  SettingsFileHeader lockHeaders[2] = {};
+  String lockValues[2];
+  int slot = newestSettingsSlot("encoder", lockHeaders, lockValues);
+  bool locked = slot >= 0 ? lockValues[slot] != "{\"locked\":false}" :
+      (SPIFFS.exists(settingsSlotPath("encoder", 0).c_str()) ||
+       SPIFFS.exists(settingsSlotPath("encoder", 1).c_str()) || !SPIFFS.totalBytes());
+  portENTER_CRITICAL(&encoderMux);
+  encoderLocked = locked;
+  encoderPosition = encoderQuarterSteps = 0;
+  encoderActivity = millis();
+  portEXIT_CRITICAL(&encoderMux);
   
   // Загрузка счетчика перезагрузок и получение причины перезагрузки
   loadBootCountFromEEPROM();
@@ -7732,6 +7679,7 @@ void loop() {
     if (elapsed >= SENSORS_RESET_DELAY) {
       sensorsRelayState = true;
       digitalWrite(PIN_RELAY_SENSORS, HIGH);
+      sensorPowerChanged();
       sensorsResetPending = false;
       lastSensorsDetectedTime = now;  // Обновляем время обнаружения после ручного сброса
     }
@@ -7962,7 +7910,7 @@ void loop() {
   
   // Обновление дисплея (чаще при погасании — для мигания)
   static unsigned long lastDisplayUpdate = 0;
-  unsigned long displayInterval = (boilerExtinguished || systemState == "КОТЕЛ_ПОГАС" || systemState == "ОШИБКА_РОЗЖИГА") ? 200UL : 1000UL;
+  unsigned long displayInterval = fanState ? 350UL : 1000UL;
   if (now - lastDisplayUpdate > displayInterval || now < lastDisplayUpdate) {
     lastDisplayUpdate = now;
     updateDisplay();
@@ -7975,7 +7923,7 @@ void loop() {
   
   // Обновление температур с датчиков (каждые 3 секунды для сбора данных за 30 секунд)
   static unsigned long lastTempUpdate = 0;
-  if (tempRequestPending || now - lastTempUpdate >= 3000) {
+  if (sensorsRelayState && (requestFreshConversion || tempRequestPending || now - lastTempUpdate >= 3000)) {
     if (!tempRequestPending) lastTempUpdate = now;
     noteLoopStage("temp");
     updateTemperatures();

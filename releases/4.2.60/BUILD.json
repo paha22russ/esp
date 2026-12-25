@@ -1,0 +1,8 @@
+{
+  "version": "4.2.60",
+  "size": 1227680,
+  "sha256": "c32d89b371a1c7161664bd368a671b9c97356e9f7554ac558e57f9bdaf4253b0",
+  "build": "SUCCESS",
+  "tests": "Host C++ and JS tests, mocked browser UI at 360, 800 and 1024 px",
+  "hardware_tested": false
+}

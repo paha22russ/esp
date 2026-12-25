@@ -1,6 +1,6 @@
 # ESP32 Boiler Control
 
-Текущая версия **4.2.59**. [Предупреждения и доступность датчика](releases/4.2.59/CHANGES_RU.md). Файл `СОСТОЯНИЕ.md` содержит исторические наблюдения.
+Текущая версия **4.2.60**. [Проверка датчиков, энкодер и OLED](releases/4.2.60/CHANGES_RU.md). Файл `СОСТОЯНИЕ.md` содержит исторические наблюдения.
 
 Проект управления котлом на ESP32 с веб-интерфейсом, MQTT, OTA-обновлением через GitHub и доступом через VPS-туннель.
 
@@ -22,6 +22,8 @@
 pio run -e esp32dev
 python tests/run_tests.py
 node tests/ui_targets_test.js
+node tests/faults_test.js
+node tests/encoder_ui_test.js
 ```
 
 Для тестов требуются Python, компилятор C++14 (по умолчанию `g++`, можно указать `CXX`) и Node.js. Release-образ приложения находится в `.pio/build/esp32dev/firmware.bin`.
