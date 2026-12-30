@@ -57,7 +57,7 @@ extern "C" bool verifyRollbackLater() { return true; }
 #define EEPROM_ADDR_FAN_STATS 4400  // Статистика работы вентилятора (около 50 байт)
 
 // Версия прошивки
-#define FIRMWARE_VERSION "4.2.61"
+#define FIRMWARE_VERSION "4.2.62"
 #include "EventJournal.h"
 #include "OtaResultPolicy.h"
 #include "SettingsStore.h"
@@ -239,6 +239,7 @@ String systemState = "IDLE";
 int workMode = 0;  // 0 = Авто, 1 = Комфорт
 
 // Контуры отопления: насос1 = дом, насос2 = второй контур
+const char* stopReason = ""; // Assigned only static literals, reported with the MQTT snapshot.
 bool circuit1Enabled = true;
 bool circuit2Enabled = true;
 
@@ -569,6 +570,7 @@ void queuePumpCircuitApply(bool demand, bool forceSafety);
 void processPumpStagger(unsigned long now);
 void drivePumpPin(uint8_t pin, int level);
 void bootEnergizePumps();
+bool outdoorForcesPumps();
 void applyBootCircuitsFromSettings();
 void servicePumpBootWindow();
 void publishSystemEnabledMqtt();
@@ -621,6 +623,7 @@ void bootEnergizePumps() {
 
 // После чтения EEPROM: выключенный контур гасим, разрешённый держим включённым.
 void applyBootCircuitsFromSettings() {
+  if (outdoorForcesPumps()) return; // Keep boot circulation until the first outdoor sample.
   if (!circuit1Enabled) {
     pumpState = false;
     drivePumpPin(PIN_RELAY_PUMP, relaySettings.pumpOffIsLow ? LOW : HIGH);
@@ -2427,7 +2430,7 @@ bool isSupplyTempValid() {
 // или уличного датчика нет (не назначен, молчит, завис на 85 °C).
 bool outdoorForcesPumps() {
   if (sensorMapping.outside.length() != 16) return true;
-  if (lastValidOutdoorTempTime == 0) return true;
+  if (!outsideFilter.fresh(millis()) || lastValidOutdoorTempTime == 0 || !isfinite(outdoorTemp)) return true;
   if (outdoorTemp >= 84.9f || outdoorTemp <= -50.0f || outdoorTemp >= 150.0f) return true;
   unsigned long now = millis();
   unsigned long age = (now >= lastValidOutdoorTempTime)
@@ -2452,6 +2455,7 @@ void clearIgnitionPumpHold() {
 
 void armIgnitionPumpHold() {
   clearIgnitionPumpHold();
+  if (outdoorForcesPumps()) { applyPumpCircuitOutputs(true, true); return; }
   bool pumpsWereOff = !pumpState && !pump2State;
   bool fromBoiler = false;
   float heat = ignitionHeatC(&fromBoiler);
@@ -2656,6 +2660,10 @@ void applySystemEnable(bool enable, const char* source) {
       systemState == "COAL_BURNED"
   );
   
+  stopReason = strcmp(src, "ignition_failed") == 0 ? "ignition_failed" :
+               strcmp(src, "extinguished") == 0 ? "extinguished" :
+               strcmp(src, "coal_burned") == 0 ? "coal_burned" :
+               strcmp(src, "heating_timeout") == 0 ? "heating_timeout" : "manual";
   systemEnabled = false;
   setFanDesired(false);
   
@@ -2707,6 +2715,10 @@ void applySystemEnable(bool enable, const char* source) {
 // Логика насоса: обычный режим + выбег после выкл + защита при росте подачи + контуры
 void updatePumpLogic(unsigned long now) {
   if (otaSafeMode) { forceOtaOutputs(); return; }
+  if (outdoorForcesPumps()) {
+    clearIgnitionPumpHold();
+    manualPumpControl = manualPump2Control = false;
+  }
   if (ignitionPumpHold) {
     serviceIgnitionPumps(now);
     return;
@@ -2963,6 +2975,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   if (topicStr == circuit1SetTopic) {
     bool enable = false;
     if (parseMqttOnOff(message, enable)) {
+      if (!enable && outdoorForcesPumps()) { circuitsMqttPending = true; return; }
       circuit1Enabled = enable;
       // EEPROM.commit и MQTT publish — только из loop(), не из mqttCallback
       relaySettingsSavePending = true;
@@ -2975,6 +2988,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   if (topicStr == circuit2SetTopic) {
     bool enable = false;
     if (parseMqttOnOff(message, enable)) {
+      if (!enable && outdoorForcesPumps()) { circuitsMqttPending = true; return; }
       circuit2Enabled = enable;
       relaySettingsSavePending = true;
       circuitsMqttPending = true;
@@ -3106,10 +3120,12 @@ void publishMqttState() {
   doc["fan"] = fanState;
   doc["pump"] = pumpState;
   doc["pump2"] = pump2State;
-  doc["circuit1Enabled"] = circuit1Enabled;
-  doc["circuit2Enabled"] = circuit2Enabled;
+  doc["frostProtection"] = outdoorForcesPumps();
+  doc["circuit1Enabled"] = circuit1Enabled || outdoorForcesPumps();
+  doc["circuit2Enabled"] = circuit2Enabled || outdoorForcesPumps();
   doc["systemEnabled"] = systemEnabled;
   doc["pumpCoastActive"] = pumpCoastActive;
+  doc["stopReason"] = systemEnabled ? "" : stopReason;
   doc["state"] = supplyGuard.fault ? "SENSOR_FAULT" : systemState;
   doc["wifiRSSI"] = WiFi.RSSI();
   doc["wifiSSID"] = WiFi.SSID();
@@ -3188,8 +3204,8 @@ void publishMqttSimple() {
   mqttClient.publish(fanTopic.c_str(), fanState ? "1" : "0", false);
   mqttClient.publish(pumpTopic.c_str(), pumpState ? "1" : "0", false);
   mqttClient.publish(pump2Topic.c_str(), pump2State ? "1" : "0", false);
-  mqttClient.publish(circuit1Topic.c_str(), circuit1Enabled ? "1" : "0", true);
-  mqttClient.publish(circuit2Topic.c_str(), circuit2Enabled ? "1" : "0", true);
+  mqttClient.publish(circuit1Topic.c_str(), (circuit1Enabled || outdoorForcesPumps()) ? "1" : "0", true);
+  mqttClient.publish(circuit2Topic.c_str(), (circuit2Enabled || outdoorForcesPumps()) ? "1" : "0", true);
   
   // Публикация режима работы (0 = Авто, 1 = Комфорт)
   mqttClient.publish(workModeTopic.c_str(), String(workMode).c_str(), false);
@@ -3231,8 +3247,9 @@ void publishMqttML() {
   doc["fan"] = fanState;
   doc["pump"] = pumpState;
   doc["pump2"] = pump2State;
-  doc["circuit1Enabled"] = circuit1Enabled;
-  doc["circuit2Enabled"] = circuit2Enabled;
+  doc["frostProtection"] = outdoorForcesPumps();
+  doc["circuit1Enabled"] = circuit1Enabled || outdoorForcesPumps();
+  doc["circuit2Enabled"] = circuit2Enabled || outdoorForcesPumps();
   doc["systemEnabled"] = systemEnabled;
   doc["state"] = supplyGuard.fault ? "SENSOR_FAULT" : systemState;
   
@@ -3362,7 +3379,7 @@ void handleEncoderButton() {
     return;
   }
   if (raw != previousRaw) { previousRaw = raw; rawChangedAt = currentTime; }
-  if (currentTime - rawChangedAt < 80) return;
+  if (currentTime - rawChangedAt < 30) return;
   stable = raw;
   if (!armed) {
     if (!stable) armed = true;
@@ -3372,11 +3389,11 @@ void handleEncoderButton() {
   portENTER_CRITICAL(&encoderMux);
   activity = encoderActivity;
   portEXIT_CRITICAL(&encoderMux);
-  bool rotationQuiet = currentTime - activity >= 2000;
+  bool rotationQuiet = currentTime - activity >= 300;
   if (buttonWasPressed && !rotationQuiet) cancelled = true;
   bool currentButtonState = stable;
-  const unsigned long BUTTON_MIN_PRESS_MS = 200;
-  const unsigned long BUTTON_MIN_INTERVAL_MS = 500;
+  const unsigned long BUTTON_MIN_PRESS_MS = 80;
+  const unsigned long BUTTON_MIN_INTERVAL_MS = 250;
   const unsigned long BUTTON_LONG_PRESS_MS = 3000;
 
   // Обработка нажатия кнопки
@@ -3385,7 +3402,7 @@ void handleEncoderButton() {
     if (!buttonWasPressed) {
       // Кнопка только что нажата - запоминаем время
       cancelled = !rotationQuiet;
-      buttonPressStartTime = currentTime;
+      buttonPressStartTime = rawChangedAt;
       buttonWasPressed = true;
       buttonHandled = false;
       longPressHandled = false;
@@ -3414,7 +3431,7 @@ void handleEncoderButton() {
     // Кнопка отпущена
     if (buttonWasPressed) {
       // Кнопка только что отпущена
-      unsigned long pressDuration = currentTime - buttonPressStartTime;
+      unsigned long pressDuration = rawChangedAt - buttonPressStartTime;
       
       // Проверяем минимальное время нажатия (защита от дребезга)
       // Короткое нажатие обрабатываем только если не было длительного
@@ -3740,7 +3757,7 @@ void processPumpStagger(unsigned long now) {
   if (!pump2StaggerPending) {
     return;
   }
-  if (now < pump2StaggerAtMs) {
+  if (int32_t(now - pump2StaggerAtMs) < 0) {
     return;
   }
   pump2StaggerPending = false;
@@ -3756,7 +3773,11 @@ void applyPumpCircuitOutputs(bool demand, bool forceSafety) {
   bool want1 = false;
   bool want2 = false;
 
-  if (forceSafety) {
+  if (outdoorForcesPumps()) {
+    // Includes queued commands, ignition and shutdown. Keep the two-second stagger below.
+    manualPumpControl = manualPump2Control = false;
+    want1 = want2 = true;
+  } else if (forceSafety) {
     if (bothOff) {
       want1 = true;
       want2 = true;
@@ -4229,8 +4250,8 @@ void publishCircuitsMqtt() {
   String t2 = mqttSettings.prefix + "/simple/circuit2";
   String p1 = mqttSettings.prefix + "/simple/pump";
   String p2 = mqttSettings.prefix + "/simple/pump2";
-  mqttClient.publish(t1.c_str(), circuit1Enabled ? "1" : "0", true);
-  mqttClient.publish(t2.c_str(), circuit2Enabled ? "1" : "0", true);
+  mqttClient.publish(t1.c_str(), (circuit1Enabled || outdoorForcesPumps()) ? "1" : "0", true);
+  mqttClient.publish(t2.c_str(), (circuit2Enabled || outdoorForcesPumps()) ? "1" : "0", true);
   mqttClient.publish(p1.c_str(), pumpState ? "1" : "0", false);
   mqttClient.publish(p2.c_str(), pump2State ? "1" : "0", false);
   circuitsMqttPending = false;
@@ -4270,8 +4291,9 @@ void handleStatus() {
   doc["fan"] = fanState;
   doc["pump"] = pumpState;
   doc["pump2"] = pump2State;
-  doc["circuit1Enabled"] = circuit1Enabled;
-  doc["circuit2Enabled"] = circuit2Enabled;
+  doc["frostProtection"] = outdoorForcesPumps();
+  doc["circuit1Enabled"] = circuit1Enabled || outdoorForcesPumps();
+  doc["circuit2Enabled"] = circuit2Enabled || outdoorForcesPumps();
   doc["systemEnabled"] = systemEnabled;
   doc["state"] = supplyGuard.fault ? "SENSOR_FAULT" : systemState;
   doc["workMode"] = workMode;
@@ -4497,11 +4519,30 @@ void handleSetpoint() {
   }
 }
 
+static void rejectFrostStop() {
+  server.send(409, "application/json",
+    "{\"success\":false,\"error\":\"Защита от замерзания: отключение насосов запрещено\",\"circuit1Enabled\":true,\"circuit2Enabled\":true}");
+}
+
+static bool rejectCircuitStop(const JsonDocument& doc) {
+  if (!outdoorForcesPumps()) return false;
+  if ((doc.containsKey("circuit1Enabled") && !doc["circuit1Enabled"].as<bool>()) ||
+      (doc.containsKey("circuit2Enabled") && !doc["circuit2Enabled"].as<bool>())) {
+    rejectFrostStop();
+    return true;
+  }
+  return false;
+}
+
 // API: Управление устройствами
 void handleControl() {
   if (server.hasArg("device") && server.hasArg("state")) {
     String device = server.arg("device");
     bool state = server.arg("state").toInt() == 1;
+    if (!state && (device == "pump" || device == "pump2") && outdoorForcesPumps()) {
+      rejectFrostStop();
+      return;
+    }
     
     bool manual = server.hasArg("manual") && server.arg("manual").toInt() == 1;  // Инженерное управление
     
@@ -4609,8 +4650,9 @@ void handleRelaySettingsGet() {
   doc["manualFanControl"] = manualFanControl;
   doc["manualPumpControl"] = manualPumpControl;
   doc["manualPump2Control"] = manualPump2Control;
-  doc["circuit1Enabled"] = circuit1Enabled;
-  doc["circuit2Enabled"] = circuit2Enabled;
+  doc["frostProtection"] = outdoorForcesPumps();
+  doc["circuit1Enabled"] = circuit1Enabled || outdoorForcesPumps();
+  doc["circuit2Enabled"] = circuit2Enabled || outdoorForcesPumps();
   doc["pump2"] = pump2State;
   if (lastManualControlTime > 0) {
     unsigned long elapsed = millis() - lastManualControlTime;
@@ -4641,6 +4683,7 @@ void handleRelaySettingsPost() {
       return;
     }
     
+    if (rejectCircuitStop(doc)) return;
     KLog.print("[Реле] Текущие настройки: fanOffIsLow=");
     KLog.print(relaySettings.fanOffIsLow ? "true" : "false");
     KLog.print(", pumpOffIsLow=");
@@ -4713,8 +4756,8 @@ void handleRelaySettingsPost() {
 void handleCircuits() {
   if (server.method() == HTTP_GET) {
     DynamicJsonDocument doc(256);
-    doc["circuit1Enabled"] = circuit1Enabled;
-    doc["circuit2Enabled"] = circuit2Enabled;
+    doc["circuit1Enabled"] = circuit1Enabled || outdoorForcesPumps();
+    doc["circuit2Enabled"] = circuit2Enabled || outdoorForcesPumps();
     doc["pump"] = pumpState;
     doc["pump2"] = pump2State;
     String response;
@@ -4733,6 +4776,7 @@ void handleCircuits() {
       server.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
       return;
     }
+    if (rejectCircuitStop(doc)) return;
     unsigned long toggleNow = millis();
     bool circuitChanged = false;
     if (doc.containsKey("circuit1Enabled")) {
@@ -7662,6 +7706,12 @@ void loop() {
     }
   }
 
+  static bool previousFrost = false;
+  bool frostNow = outdoorForcesPumps();
+  if (previousFrost != frostNow) {
+    previousFrost = frostNow;
+    circuitsMqttPending = true;
+  }
   processPumpStagger(now);
 
   if (pumpCircuitApplyPending) {

@@ -15,6 +15,15 @@ cases = [
     ('encoder_button_test', 'void handleEncoderButton()', '// Главная функция обработки энкодера'),
 ]
 with tempfile.TemporaryDirectory() as folder:
+    frost = source[source.index('bool outdoorForcesPumps() {'):source.index('// Same sensor as')]
+    frost += source[source.index('void processPumpStagger(unsigned long now) {'):source.index('// Функция синхронизации состояния реле')]
+    cpp = Path(folder) / 'frost.cpp'
+    exe = Path(folder) / 'frost.exe'
+    harness = (root / 'tests/frost_test.cpp.in').read_text(encoding='utf-8')
+    cpp.write_text(harness.replace('// PRODUCTION_FUNCTION', frost), encoding='utf-8')
+    subprocess.run([*cxx, '-std=c++14', str(cpp), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+    print('Frost override, stagger, manual control, missing and stale sensor: PASS')
     for name, start, end in cases:
         a = source.index(start)
         function = source[a:source.index(end, a)]

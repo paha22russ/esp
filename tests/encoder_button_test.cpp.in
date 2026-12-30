@@ -28,7 +28,7 @@ int main() {
   sample(2500,false);
   sample(3000,true); sample(3040,false); sample(3200,false);
   assert(!feeds && !ignitions);
-  sample(4000,true); sample(4090,true); sample(4400,false); sample(4490,false);
+  sample(4000,true); sample(4035,true); sample(4100,false); sample(4135,false);
   assert(feeds == 1 && !ignitions);
   sample(5000,true); sample(5090,true); sample(8100,true); sample(8300,true);
   sample(8400,false); sample(8500,false);

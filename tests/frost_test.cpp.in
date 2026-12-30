@@ -1,0 +1,48 @@
+#include <cassert>
+#include <cmath>
+#include <climits>
+#include <cstdint>
+#include <string>
+using std::isfinite;
+unsigned long clockMs = 100, lastValidOutdoorTempTime = 100, pump2StaggerAtMs;
+unsigned long millis() { return clockMs; }
+struct { std::string outside = "0123456789abcdef"; } sensorMapping;
+struct { bool valid = true; bool fresh(unsigned long) { return valid; } } outsideFilter;
+float outdoorTemp = -10;
+constexpr float PUMP_FROST_OUTDOOR_C = -5;
+constexpr unsigned long PUMP2_STAGGER_MS = 2000, OUTDOOR_SENSOR_STALE_MS = 60000;
+bool pumpState, pump2State, circuit1Enabled, circuit2Enabled;
+bool manualPumpControl, manualPump2Control, pump2StaggerPending, pump2StaggerTargetOn;
+void setPumpDesired(bool on) { assert(!manualPumpControl); pumpState = on; }
+void setPump2Desired(bool on) { assert(!manualPump2Control); pump2State = on; }
+// PRODUCTION_FUNCTION
+int main() {
+  for(int mask=0; mask<4; ++mask) {
+    circuit1Enabled = mask & 1;
+    circuit2Enabled = mask & 2;
+    pumpState = pump2State = pump2StaggerPending = false;
+    manualPumpControl = manualPump2Control = true;
+    outdoorTemp = -5.1f;
+    applyPumpCircuitOutputs(false,false);
+    assert(pumpState && !pump2State && pump2StaggerPending);
+    clockMs += 1999;
+    applyPumpCircuitOutputs(true,true);
+    processPumpStagger(clockMs);
+    assert(!pump2State);
+    processPumpStagger(++clockMs);
+    assert(pumpState && pump2State);
+    outdoorTemp = -5;
+    applyPumpCircuitOutputs(true,false);
+    assert(pumpState==circuit1Enabled && pump2State==circuit2Enabled);
+  }
+  outdoorTemp = 10;
+  outsideFilter.valid = false;
+  assert(outdoorForcesPumps());
+  outsideFilter.valid = true;
+  assert(!outdoorForcesPumps());
+  clockMs += OUTDOOR_SENSOR_STALE_MS;
+  assert(outdoorForcesPumps());
+  lastValidOutdoorTempTime = clockMs;
+  outdoorTemp = NAN;
+  assert(outdoorForcesPumps());
+}

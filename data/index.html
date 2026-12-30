@@ -1081,6 +1081,7 @@
             <!-- Отключение насосов (контуры) -->
             <div style="background: #2a2a2a; border-radius: 12px; padding: 12px; margin: 8px 0;">
                 <div style="font-size: 0.85em; color: #aaa; margin-bottom: 10px; text-align: center;">Насосы — отключение контуров</div>
+            <div id="frostNotice" hidden style="color:#9edfff;margin-bottom:10px">Защита от замерзания. Оба насоса обязательны при температуре ниже −5 °C или без данных с улицы.</div>
                 <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
                     <div style="text-align: center;">
                         <div style="font-size: 0.8em; color: #ccc; margin-bottom: 4px;">Контур 1 (дом)</div>
@@ -2431,11 +2432,19 @@
         }, 2000);
 
         let statusRequestSequence = 0, lastStatusApplied = 0;
+        let pollInFlight = false;
         function updateData() {
+            if (pollInFlight) return;
+            pollInFlight = true;
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            const deadline = setTimeout(() => {
+                if (controller) controller.abort();
+                if (statusSequence === statusRequestSequence) pollInFlight = false;
+            }, 12000);
             const statusSequence = ++statusRequestSequence;
             const boilerToken = boilerTarget.token();
             const homeToken = homeTarget.token();
-            fetch('/api/status', {cache:'no-store'})
+            fetch('/api/status', controller ? {cache:'no-store',signal:controller.signal} : {cache:'no-store'})
                 .then(r => {
                     if (!r.ok) {
                         throw new Error('HTTP error! status: ' + r.status);
@@ -2452,6 +2461,10 @@
                     lastStatusApplied = statusSequence;
                     lastStatusTime = Date.now();
                     showFaults(d);
+                    const frost = d.frostProtection === true;
+                    document.getElementById('frostNotice').hidden = !frost;
+                    document.querySelectorAll('button[onclick^="setCircuit"][onclick*="false"], #circuit1Enabled, #circuit2Enabled')
+                        .forEach(el => { el.disabled = frost; });
                     // Определяем режим работы
                     const isComfortMode = (d.workMode === 1);
                     
@@ -2871,7 +2884,10 @@
                 })
                 .catch(e => {
                     console.error('Error updating data:', e);
-                    // Не блокируем выполнение при ошибке - просто логируем
+                })
+                .then(() => {
+                    clearTimeout(deadline);
+                    if (statusSequence === statusRequestSequence) pollInFlight = false;
                 });
         }
 
@@ -2951,10 +2967,11 @@
                 button.style.background = '#E74C3C';
                 timer.style.display = 'block';
                 
-                // Обновление таймера
+                coalDeadline = Date.now() + remainingSeconds * 1000;
                 updateCoalFeedingTimer(remainingSeconds);
             } else {
                 button.disabled = false;
+                coalDeadline = 0;
                 buttonText.textContent = '🔥 Запустить';
                 button.style.background = '#F39C12';
                 timer.style.display = 'none';
@@ -2985,27 +3002,17 @@
         }
 
         // Интервал для обновления таймера подброса угля
-        let coalFeedingTimerInterval = null;
+        let coalFeedingTimerInterval = null, coalDeadline = 0;
         function startCoalFeedingTimer() {
-            if (coalFeedingTimerInterval) {
-                clearInterval(coalFeedingTimerInterval);
-            }
+            if (coalFeedingTimerInterval) return;
             coalFeedingTimerInterval = setInterval(() => {
-                fetch('/api/coalFeeding')
-                    .then(r => r.json())
-                    .then(d => {
-                        if (d.coalFeeding && d.remaining > 0) {
-                            updateCoalFeedingTimer(d.remaining);
-                        } else if (d.coalFeeding === false) {
-                            updateCoalFeedingStatus(false, 0);
-                            if (coalFeedingTimerInterval) {
-                                clearInterval(coalFeedingTimerInterval);
-                                coalFeedingTimerInterval = null;
-                            }
-                        }
-                    })
-                    .catch(e => console.error('Error updating coal feeding timer:', e));
-            }, 1000); // Обновление каждую секунду
+                const remaining = Math.max(0, Math.ceil((coalDeadline - Date.now()) / 1000));
+                updateCoalFeedingTimer(remaining);
+                if (!remaining) {
+                    clearInterval(coalFeedingTimerInterval);
+                    coalFeedingTimerInterval = null;
+                }
+            }, 1000);
         }
 
         function saveAutoSettings() {
@@ -3625,6 +3632,7 @@
         
         // Функция для обновления температур в выпадающих списках
         function updateSensorTemperaturesInSelects() {
+            if (document.hidden || !document.getElementById('settingsSensors').classList.contains('active')) return;
             // Получаем текущие температуры через сканирование
             fetch('/api/sensors/scan', { method: 'POST' })
                 .then(r => r.json())
@@ -3910,7 +3918,7 @@
             
             updateData();
             updateInterval = setInterval(updateData, 3000); // Оптимизировано до 3 секунд
-            startCoalFeedingTimer(); // Запуск таймера подброса угля
+
             
             // Периодическое обновление температур в выпадающих списках датчиков (каждые 10 секунд)
             setInterval(updateSensorTemperaturesInSelects, 10000);

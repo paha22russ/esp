@@ -1,0 +1,8 @@
+{
+  "version": "4.2.62",
+  "size": 1187840,
+  "sha256": "3104fb9ba8b8afa5d5bef76f2ca986f9c1f8e3809537aca6ab39b35102bb4402",
+  "build": "SUCCESS",
+  "tests": "Host C++ and JS tests passed including frost and encoder",
+  "hardware_tested": false
+}
