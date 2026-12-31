@@ -1,0 +1,9 @@
+{
+  "version": "4.2.64",
+  "size": 1192768,
+  "sha256": "6f90c0a4db890ae49e70604222cd063bded76aed39866af7f048d353ce044336",
+  "build": "SUCCESS",
+  "tests": "Host C++ and JS tests passed including ignition, rollover, frost and encoder",
+  "hardware_tested": true,
+  "verification": "OTA boot confirmed, API, heat progress and MQTT telemetry. Physical outputs not inspected."
+}

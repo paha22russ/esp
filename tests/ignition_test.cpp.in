@@ -3,6 +3,8 @@
 #include <string>
 #include "ControlTiming.h"
 using String = std::string;
+HeatProgress heatProgress;
+struct { int ignitionCold=20, ignitionWarm=10; } autoSettings;
 struct { bool fault; } supplyGuard;
 struct { bool enabled; String prefix; } mqttSettings;
 struct { bool connected(){return false;} void publish(const char*,const char*,bool){} } mqttClient;
@@ -20,6 +22,16 @@ void logEvent(const char* type,const char*){event=type;}
 void applySystemEnable(bool enabled,const char*){systemEnabled=enabled;}
 // PRODUCTION_FUNCTION
 int main(){
+  heatProgress.begin(24);
+  assert(!heatProgress.advance(24.0625f,100));
+  assert(!heatProgress.advance(24.125f,200));
+  assert(!heatProgress.advance(24.125f,200));
+  assert(!heatProgress.advance(24,300));
+  assert(!heatProgress.advance(24.125f,400));
+  assert(heatProgress.advance(24.125f,500));
+  assert(!heatProgress.advance(23,600));
+  assert(!heatProgress.advance(24.125f,700));
+  assert(!heatProgress.advance(24.125f,800));
   assert(controlElapsed(10000,10001)==0);
   assert(controlElapsed(4,0xfffffffeu)==6);
   checkIgnitionProgress(10000);

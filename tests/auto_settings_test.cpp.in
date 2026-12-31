@@ -11,7 +11,11 @@ bool autoSettingsDirty=false, autoSettingsSaveFailed=false, settingsStoreError=f
 unsigned long lastAutoSettingsChange=0, lastAutoSettingsAttempt=0;
 const size_t SETTINGS_JSON_MAX=4096;
 struct { float setpoint=42,minTemp=40,maxTemp=80,hysteresis=2,inertiaTemp=50;
- int inertiaTime=10; float overheatTemp=77; int heatingTimeout=30; } autoSettings;
+ int inertiaTime=10; float overheatTemp=77; int heatingTimeout = 120;
+  int ignitionCold = 20;
+  int ignitionWarm = 10;
+  int extinguishMinutes = 60;
+  int coalMinutes = 10; } autoSettings;
 float setpoint=42;
 struct { void println(const char*) {} } KLog;
 const char* settingsStoreLastError = "mock_failure";
@@ -26,7 +30,15 @@ bool writeSettingsJson(const char*,const String& value) {
 String readSettingsJson(const char*) { return corruptRead ? "{}" : stored; }
 // PRODUCTION_FUNCTION
 int main() {
- assert(saveAutoSettingsToEEPROM()); // Existing 42C.
+ stored=R"({"heatingTimeout":30})";
+ loadAutoSettingsFromEEPROM();
+ assert(autoSettings.heatingTimeout==120);
+ autoSettings.heatingTimeout=30;
+ autoSettings.ignitionWarm=8;
+ assert(saveAutoSettingsToEEPROM());
+ autoSettings.heatingTimeout=120;
+ loadAutoSettingsFromEEPROM();
+ assert(autoSettings.heatingTimeout==30 && autoSettings.ignitionWarm==8);
  autoSettings.setpoint=setpoint=50; autoSettingsDirty=true;
  lastAutoSettingsChange=clockMs=100;
  clockMs=2099; serviceAutoSettingsSave(); assert(writes==1);

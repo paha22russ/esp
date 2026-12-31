@@ -1179,8 +1179,28 @@
                     <input type="number" id="autoOverheatTemp" min="70" max="85" value="77" step="1">
                 </div>
                 <div class="setting-item">
-                    <label>Таймаут разогрева (минуты)</label>
-                    <input type="number" id="autoHeatingTimeout" min="10" max="60" value="30" step="1">
+                    <strong>Таймеры, мин</strong>
+                    <p>Разогрев отсчитывается заново, когда два замера подтверждают рост подачи на 0,125 °C от предыдущего подтверждённого максимума.</p>
+                </div>
+                <div class="setting-item">
+                    <label for="autoHeatingTimeout">Разогрев без роста подачи (10–120)</label>
+                    <input type="number" id="autoHeatingTimeout" data-timer="heatingTimeout" min="10" max="120" value="120" step="1" required disabled>
+                </div>
+                <div class="setting-item">
+                    <label for="autoIgnitionCold">Розжиг при подаче ниже 30 °C (1–20)</label>
+                    <input type="number" id="autoIgnitionCold" data-timer="ignitionCold" min="1" max="20" value="20" step="1" required disabled>
+                </div>
+                <div class="setting-item">
+                    <label for="autoIgnitionWarm">Розжиг при подаче от 30 °C (1–10)</label>
+                    <input type="number" id="autoIgnitionWarm" data-timer="ignitionWarm" min="1" max="10" value="10" step="1" required disabled>
+                </div>
+                <div class="setting-item">
+                    <label for="autoExtinguishMinutes">Погасание · работа вентилятора до проверки падения на 5 °C (10–60)</label>
+                    <input type="number" id="autoExtinguishMinutes" data-timer="extinguishMinutes" min="10" max="60" value="60" step="1" required disabled>
+                </div>
+                <div class="setting-item">
+                    <label for="autoCoalMinutes">Прогорание угля · непрерывное снижение температуры (1–10)</label>
+                    <input type="number" id="autoCoalMinutes" data-timer="coalMinutes" min="1" max="10" value="10" step="1" required disabled>
                 </div>
             </div>
 
@@ -3022,10 +3042,17 @@
                 hysteresis: parseFloat(document.getElementById('autoHysteresis').value),
                 inertiaTemp: parseFloat(document.getElementById('autoInertiaTemp').value),
                 inertiaTime: parseFloat(document.getElementById('autoInertiaTime').value),
-                overheatTemp: parseFloat(document.getElementById('autoOverheatTemp').value),
-                heatingTimeout: parseFloat(document.getElementById('autoHeatingTimeout').value)
+                overheatTemp: parseFloat(document.getElementById('autoOverheatTemp').value)
             };
-            
+            for (const input of document.querySelectorAll('[data-timer]')) {
+                if (input.disabled) continue;
+                if (!input.checkValidity()) {
+                    alert('Проверьте таймер. Допустимо от ' + input.min + ' до ' + input.max + ' минут.');
+                    input.focus();
+                    return;
+                }
+                settings[input.dataset.timer] = Number(input.value);
+            }
             const setpointInput = document.getElementById('autoSetpoint');
             if (setpointInput.dataset.edited === '1') settings.setpoint = parseFloat(setpointInput.value);
             fetch('/api/settings/auto', {
@@ -3174,9 +3201,11 @@
                     if (d.overheatTemp !== undefined && d.overheatTemp !== null && !isNaN(d.overheatTemp) && d.overheatTemp >= 70 && d.overheatTemp <= 90) {
                         document.getElementById('autoOverheatTemp').value = d.overheatTemp;
                     }
-                    if (d.heatingTimeout !== undefined && d.heatingTimeout !== null && !isNaN(d.heatingTimeout) && d.heatingTimeout >= 10 && d.heatingTimeout <= 120) {
-                        document.getElementById('autoHeatingTimeout').value = d.heatingTimeout;
-                    }
+                    document.querySelectorAll('[data-timer]').forEach(function(input) {
+                        const value = d[input.dataset.timer];
+                        input.disabled = !Number.isInteger(value) || value < Number(input.min) || value > Number(input.max);
+                        if (!input.disabled) input.value = value;
+                    });
                     alert('Настройки загружены!');
                 })
                 .catch(e => console.error('Error:', e));

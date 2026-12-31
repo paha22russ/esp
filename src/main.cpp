@@ -58,7 +58,7 @@ extern "C" bool verifyRollbackLater() { return true; }
 #define EEPROM_ADDR_FAN_STATS 4400  // Статистика работы вентилятора (около 50 байт)
 
 // Версия прошивки
-#define FIRMWARE_VERSION "4.2.63"
+#define FIRMWARE_VERSION "4.2.64"
 #include "EventJournal.h"
 #include "OtaResultPolicy.h"
 #include "SettingsStore.h"
@@ -242,7 +242,6 @@ void noteLoopStage(const char* stage) {
 }
 
 // Константы для обнаружения прогорания угля
-const unsigned long COAL_BURNED_CHECK_TIME = 10 * 60 * 1000;  // 10 минут в миллисекундах
 bool fanState = false;
 bool pumpState = false;
 bool pump2State = false;
@@ -302,6 +301,7 @@ const unsigned long COAL_FEEDING_DURATION = 10 * 60 * 1000;  // 10 минут в
 bool fanStateBeforeCoalFeeding = false;  // Состояние вентилятора до подброса угля
 
 // Переменная для отслеживания времени начала разогрева
+HeatProgress heatProgress;
 unsigned long heatingStartTime = 0;  // Время начала разогрева (для проверки таймаута)
 
 // Переменные для защиты от застоя насоса
@@ -315,15 +315,12 @@ unsigned long coalBurnedCheckStart = 0;  // Время начала отслеж
 unsigned long fanStartTime = 0;  // Время начала работы вентилятора
 float maxTempDuringFan = 0.0;   // Максимальная температура за время работы вентилятора
 bool boilerExtinguished = false; // Флаг погасания котла
-const unsigned long BOILER_EXTINGUISHED_CHECK_TIME = 60 * 60 * 1000;  // 60 минут в миллисекундах
 const float BOILER_EXTINGUISHED_TEMP_DROP = 5.0;  // Падение температуры на 5°C для определения погасания
 
 // Переменные для контроля розжига
 bool ignitionInProgress = false;  // Флаг активного розжига
 unsigned long ignitionStartTime = 0;  // Время начала розжига
 float ignitionStartTemp = 0.0;  // Температура при начале розжига
-const unsigned long IGNITION_TIMEOUT_MIN = 10 * 60 * 1000;  // 10 минут в миллисекундах (минимальный таймаут)
-const unsigned long IGNITION_TIMEOUT_MAX = 20 * 60 * 1000;  // 20 минут в миллисекундах (максимальный таймаут)
 const float IGNITION_TEMP_INCREASE = 2.0;  // Минимальное повышение температуры для успешного розжига (°C)
 const float IGNITION_PUMP_TEMP_C = 45.0f;     // насосы при розжиге холодного котла — только с этой температуры
 const unsigned long IGNITION_PUMP2_DELAY_MS = 30000UL;
@@ -404,7 +401,11 @@ struct AutoSettings {
   float inertiaTemp = 55.0;
   int inertiaTime = 10;
   float overheatTemp = 77.0;
-  int heatingTimeout = 30;
+  int heatingTimeout = 120;
+  int ignitionCold = 20;
+  int ignitionWarm = 10;
+  int extinguishMinutes = 60;
+  int coalMinutes = 10;
 } autoSettings;
 
 // Настройки режима "Комфорт"
@@ -1082,6 +1083,10 @@ bool saveAutoSettingsToEEPROM() {
   doc["inertiaTime"] = autoSettings.inertiaTime;
   doc["overheatTemp"] = autoSettings.overheatTemp;
   doc["heatingTimeout"] = autoSettings.heatingTimeout;
+  doc["ignitionCold"] = autoSettings.ignitionCold;
+  doc["ignitionWarm"] = autoSettings.ignitionWarm;
+  doc["extinguishMinutes"] = autoSettings.extinguishMinutes;
+  doc["coalMinutes"] = autoSettings.coalMinutes;
   serializeJson(doc, json);
   
   if (doc.overflowed() || (!writeSettingsJson("auto", json) || readSettingsJson("auto") != json)) {
@@ -1148,11 +1153,30 @@ void loadAutoSettingsFromEEPROM() {
           float val = doc["overheatTemp"];
           if (val >= 70 && val <= 90) autoSettings.overheatTemp = val;
         }
-        if (doc.containsKey("heatingTimeout")) {
-          int val = doc["heatingTimeout"];
-          if (val >= 10 && val <= 120) autoSettings.heatingTimeout = val;
+        // A legacy 30-minute factory value becomes 120 once. New records include ignitionCold.
+        if (!doc.containsKey("ignitionCold") && doc["heatingTimeout"] == 30) {
+          doc["heatingTimeout"] = 120;
         }
-        
+        if (doc["heatingTimeout"].is<int>()) {
+          int value = doc["heatingTimeout"];
+          if (value >= 10 && value <= 120) autoSettings.heatingTimeout = value;
+        }
+        if (doc["ignitionCold"].is<int>()) {
+          int value = doc["ignitionCold"];
+          if (value >= 1 && value <= 20) autoSettings.ignitionCold = value;
+        }
+        if (doc["ignitionWarm"].is<int>()) {
+          int value = doc["ignitionWarm"];
+          if (value >= 1 && value <= 10) autoSettings.ignitionWarm = value;
+        }
+        if (doc["extinguishMinutes"].is<int>()) {
+          int value = doc["extinguishMinutes"];
+          if (value >= 10 && value <= 60) autoSettings.extinguishMinutes = value;
+        }
+        if (doc["coalMinutes"].is<int>()) {
+          int value = doc["coalMinutes"];
+          if (value >= 1 && value <= 10) autoSettings.coalMinutes = value;
+        }
         setpoint = autoSettings.setpoint;
       } else {
         saveAutoSettingsToEEPROM();
@@ -1961,7 +1985,7 @@ void logEvent(const char* eventType, const char* details) {
   
   // Group frequent transitions and startup messages. Preserve urgent events immediately.
   bool defer = !strcmp(eventType, "FAN") || !strcmp(eventType, "PUMP") ||
-               !strcmp(eventType, "SETPOINT") || !strcmp(eventType, "CIRC") ||
+               !strcmp(eventType, "LOOP") || !strcmp(eventType, "SETPOINT") || !strcmp(eventType, "CIRC") ||
                !strcmp(eventType, "BOOT") || !strcmp(eventType, "SETTINGS_MIGRATE");
   if (!defer && !eventLogSaveError) saveEventLogToSpiffs();
   KLog.print("[Event] ");
@@ -2254,7 +2278,7 @@ void checkBoilerExtinguished(unsigned long now) {
   // Проверяем время работы вентилятора
   unsigned long fanWorkTime = controlElapsed(millis(), fanStartTime);
   
-  if (fanWorkTime >= BOILER_EXTINGUISHED_CHECK_TIME) {
+  if (fanWorkTime >= autoSettings.extinguishMinutes * 60000UL) {
     // Проверяем тренд температуры
     int trend = getTemperatureTrend(&supplyHistory);
     
@@ -2309,6 +2333,7 @@ void checkIgnitionProgress(unsigned long now) {
     ignitionInProgress = false;
     systemState = "HEATING";
     heatingStartTime = now;
+    heatProgress.begin(supplyTemp);
     beginFanCycle(now);  // новый цикл детекции погасания после успеха
     
     char details[50];
@@ -2328,7 +2353,7 @@ void checkIgnitionProgress(unsigned long now) {
   }
   
   // Проверяем таймаут (10-20 минут в зависимости от начальной температуры)
-  unsigned long timeout = (ignitionStartTemp < 30.0) ? IGNITION_TIMEOUT_MAX : IGNITION_TIMEOUT_MIN;
+  unsigned long timeout = (ignitionStartTemp < 30.0 ? autoSettings.ignitionCold : autoSettings.ignitionWarm) * 60000UL;
   
   if (ignitionElapsed >= timeout) {
     // Розжиг неудачен
@@ -3276,6 +3301,10 @@ void publishMqttML() {
   doc["inertiaTime"] = autoSettings.inertiaTime;
   doc["overheatTemp"] = autoSettings.overheatTemp;
   doc["heatingTimeout"] = autoSettings.heatingTimeout;
+  doc["ignitionCold"] = autoSettings.ignitionCold;
+  doc["ignitionWarm"] = autoSettings.ignitionWarm;
+  doc["extinguishMinutes"] = autoSettings.extinguishMinutes;
+  doc["coalMinutes"] = autoSettings.coalMinutes;
   
   // 4. Подброс угля
   doc["coalFeedingActive"] = coalFeedingActive;
@@ -3625,6 +3654,7 @@ void serviceSupplyGuard(unsigned long now) {
         supplyTemp < limit && (ignitionInProgress || supplyTemp < autoSettings.setpoint + autoSettings.hysteresis)) {
       setFanDesired(true);
       heatingStartTime = now;
+      heatProgress.begin(supplyTemp);
     }
     supplyFaultFanWasOn = false;
   }
@@ -4261,7 +4291,8 @@ void handleWebInterface() {
   unsigned long lastProgress = millis();
   while (offset < sizeof(WEB_UI_GZIP) && client.connected()) {
     size_t count = sizeof(WEB_UI_GZIP) - offset;
-    if (count > 512) count = 512;
+    if (count > 1024) count = 1024;
+    handleEncoder();
     size_t written = client.write(WEB_UI_GZIP + offset, count);
     if (written) { offset += written; lastProgress = millis(); }
     else if (millis() - lastProgress > 2000) { client.stop(); break; }
@@ -4828,6 +4859,10 @@ void handleAutoSettingsGet() {
   doc["inertiaTime"] = autoSettings.inertiaTime;
   doc["overheatTemp"] = autoSettings.overheatTemp;
   doc["heatingTimeout"] = autoSettings.heatingTimeout;
+  doc["ignitionCold"] = autoSettings.ignitionCold;
+  doc["ignitionWarm"] = autoSettings.ignitionWarm;
+  doc["extinguishMinutes"] = autoSettings.extinguishMinutes;
+  doc["coalMinutes"] = autoSettings.coalMinutes;
   
   String response;
   serializeJson(doc, response);
@@ -4847,6 +4882,18 @@ void handleAutoSettingsPost() {
       return;
     }
     
+    auto validMinutes = [&](const char* name, int low, int high) {
+      return !doc.containsKey(name) || (doc[name].is<int>() &&
+             doc[name].as<int>() >= low && doc[name].as<int>() <= high);
+    };
+    if (!validMinutes("heatingTimeout", 10, 120) ||
+        !validMinutes("ignitionCold", 1, 20) ||
+        !validMinutes("ignitionWarm", 1, 10) ||
+        !validMinutes("extinguishMinutes", 10, 60) ||
+        !validMinutes("coalMinutes", 1, 10)) {
+      server.send(400, "application/json", R"({"error":"Invalid timeout"})");
+      return;
+    }
     if (doc.containsKey("setpoint")) {
       float newSetpoint = doc["setpoint"].as<float>();
       if (newSetpoint != autoSettings.setpoint) {
@@ -4867,6 +4914,10 @@ void handleAutoSettingsPost() {
     if (doc.containsKey("inertiaTime")) autoSettings.inertiaTime = doc["inertiaTime"];
     if (doc.containsKey("overheatTemp")) autoSettings.overheatTemp = doc["overheatTemp"];
     if (doc.containsKey("heatingTimeout")) autoSettings.heatingTimeout = doc["heatingTimeout"];
+    if (doc.containsKey("ignitionCold")) autoSettings.ignitionCold = doc["ignitionCold"];
+    if (doc.containsKey("ignitionWarm")) autoSettings.ignitionWarm = doc["ignitionWarm"];
+    if (doc.containsKey("extinguishMinutes")) autoSettings.extinguishMinutes = doc["extinguishMinutes"];
+    if (doc.containsKey("coalMinutes")) autoSettings.coalMinutes = doc["coalMinutes"];
     
     setpoint = autoSettings.setpoint;
     
@@ -5207,6 +5258,7 @@ void determineSystemStateOnStartup() {
     // Устанавливаем таймер с текущего времени
     fanStartTime = now;
     heatingStartTime = now;
+    heatProgress.begin(supplyTemp);
     KLog.println("[STARTUP] Вентилятор включен - устанавливаем таймеры");
   }
   
@@ -7261,7 +7313,7 @@ void setup() {
   u8g2.setFont(u8g2_font_ncenB14_tr);
   u8g2.drawStr(0, 30, "Loading...");
   u8g2.setFont(u8g2_font_6x10_tr);
-  u8g2.drawStr(0, 50, "by Pavel");
+  u8g2.drawStr(0, 50, "by Pavel    v" FIRMWARE_VERSION);
   u8g2.sendBuffer();
   
   // Инициализация датчиков температуры DS18B20 (две шины)
@@ -7567,7 +7619,7 @@ void loop() {
   esp_task_wdt_reset();
   handleEncoder();
   now = millis();
-  serviceAutoSettingsSave();  // Before potentially slow network operations.
+  if (controlElapsed(millis(), encoderActivity) >= 2200UL) serviceAutoSettingsSave();  // Before potentially slow network operations.
   confirmOtaIfHealthy();
   servicePendingSpiffs();
   serviceWifiLink(now);
@@ -7633,13 +7685,18 @@ void loop() {
   now = millis();
   serviceSupplyGuard(now);
   
-  if (eventLogDirty && uint32_t(millis() - lastEventLogFlush) >=
+  handleEncoder();
+  const bool encoderQuiet = controlElapsed(millis(), encoderActivity) >= 2500UL &&
+                            digitalRead(PIN_ENCODER_SW) == HIGH;
+  if (encoderQuiet && eventLogDirty && uint32_t(millis() - lastEventLogFlush) >=
                        (eventLogSaveError ? 30000UL : 5000UL)) {
     saveEventLogToSpiffs();
   }
-  serviceChart(now);
+  phaseDone("journal");
+  handleEncoder();
+  if (encoderQuiet) serviceChart(millis());
   
-  phaseDone("storage");
+  phaseDone("chart");
   // Автоматическая проверка обновлений
   if (updateSettings.autoCheckEnabled && WiFi.status() == WL_CONNECTED) {
     unsigned long timeSinceLastCheck = (updateSettings.lastCheckTime == 0) ? ULONG_MAX :
@@ -7738,6 +7795,7 @@ void loop() {
   
   // Периодический вывод IP адреса убран - только энкодер для отладки
   
+  handleEncoder();
   // Публикация простых топиков MQTT (каждые 10 секунд, только если подключен)
   static unsigned long lastSimpleMqtt = 0;
   if (mqttSettings.enabled && mqttClient.connected() && 
@@ -7838,6 +7896,7 @@ void loop() {
         setFanDesired(true);
         systemState = "HEATING";
         heatingStartTime = now;
+        heatProgress.begin(supplyTemp);
         lastFanToggleTime = now;
         lastFanToggleTemp = supplyTemp;
         fanStats.cycleCount++;
@@ -7853,7 +7912,11 @@ void loop() {
       
       // 3. Проверка таймаута разогрева — SAFE STOP (FAN OFF + soft stop + coast)
       if (heatingStartTime > 0 && fanState && uint32_t(now - supplyGuard.lastGood) <= SupplyGuard::sampleGapMs) {
-        unsigned long heatingElapsed = controlElapsed(millis(), heatingStartTime) / 60000UL;
+        const uint32_t heatNow = millis();
+        if (supplyAvailable() && heatProgress.advance(supplyTemp, supplyGuard.lastGood)) {
+          heatingStartTime = heatNow ? heatNow : 1;
+        }
+        unsigned long heatingElapsed = controlElapsed(heatNow, heatingStartTime) / 60000UL;
         if (heatingElapsed >= autoSettings.heatingTimeout) {
           if (supplyTemp < autoSettings.setpoint - 5) {
             systemState = "HEATING_TIMEOUT";
@@ -7882,12 +7945,12 @@ void loop() {
             coalBurnedCheckStart = now;
           }
           unsigned long coalElapsed = (now >= coalBurnedCheckStart) ? (now - coalBurnedCheckStart) : (ULONG_MAX - coalBurnedCheckStart + now);
-          if (coalElapsed > COAL_BURNED_CHECK_TIME) {
+          if (coalElapsed >= autoSettings.coalMinutes * 60000UL) {
             systemState = "COAL_BURNED";
             boilerExtinguished = true;
             setFanDesired(false);
             char details[50];
-            snprintf(details, sizeof(details), "Падение >10 мин, T=%.1f", supplyTemp);
+            snprintf(details, sizeof(details), "Падение %d мин, T=%.1f", autoSettings.coalMinutes, supplyTemp);
             logEvent("COAL_BURNED", details);
             if (mqttSettings.enabled && mqttClient.connected()) {
               String topic = mqttSettings.prefix + "/event/coal_burned";
