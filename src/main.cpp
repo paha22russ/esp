@@ -15,7 +15,8 @@
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include <WiFiUdp.h>
-#include <NTPClient.h>
+#include <esp_sntp.h>
+#include "ControlTiming.h"
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <ESPmDNS.h>  // mDNS для доступа по kotel.local
@@ -57,7 +58,7 @@ extern "C" bool verifyRollbackLater() { return true; }
 #define EEPROM_ADDR_FAN_STATS 4400  // Статистика работы вентилятора (около 50 байт)
 
 // Версия прошивки
-#define FIRMWARE_VERSION "4.2.62"
+#define FIRMWARE_VERSION "4.2.63"
 #include "EventJournal.h"
 #include "OtaResultPolicy.h"
 #include "SettingsStore.h"
@@ -123,16 +124,27 @@ unsigned long lastEncoderRotation = 0; // Время последнего пов
 volatile unsigned long lastEncoderISRTime = 0; // Время последнего прерывания энкодера
 volatile unsigned long lastEncoderISRCallTime = 0; // Время последнего вызова ISR (для защиты от дребезга)
 volatile int encoderISRCount = 0; // Счетчик прерываний для отладки
-const unsigned long ENCODER_ROTATION_DEBOUNCE_MS = 2000; // Игнорировать кнопку после поворота (увеличено до 2 сек)
-const unsigned long ENCODER_ISR_DEBOUNCE_US = 2000; // Минимальный интервал между прерываниями (микросекунды) - увеличено для стабильности
 
 
 WiFiManager wifiManager;
 WebServer server(80);
-WiFiClient wifiClient;
+class BrokerClient : public WiFiClient {
+ public:
+  using WiFiClient::connect;
+  int connect(IPAddress ip, uint16_t port) override {
+    return WiFiClient::connect(ip, port, 1500);
+  }
+} wifiClient;
 PubSubClient mqttClient(wifiClient);
-WiFiUDP ntpUDP;
-NTPClient timeClient(ntpUDP);
+// lwIP synchronizes UTC in the background. The journal and OLED retain the configured offset.
+struct BoilerClock {
+  int32_t offsetSeconds = 0;
+  bool isTimeSet() const { return time(nullptr) >= 1700000000; }
+  uint32_t getEpochTime() const { return isTimeSet() ? uint32_t(time(nullptr) + offsetSeconds) : 0; }
+  int getHours() const { return (getEpochTime() / 3600) % 24; }
+  int getMinutes() const { return (getEpochTime() / 60) % 60; }
+  void end() { esp_sntp_stop(); }
+} timeClient;
 WiFiUDP discoveryUDP;
 bool discoveryUdpReady = false;
 unsigned long lastDiscoveryBeacon = 0;
@@ -1997,7 +2009,6 @@ uint32_t chartUtc() {
   if (!ntpSettings.enabled || !timeClient.isTimeSet()) {
     return 0;
   }
-  timeClient.update();
   int32_t utc = (int32_t)timeClient.getEpochTime() - (int32_t)ntpSettings.timezone * 3600;
   if (utc < 1700000000L) {
     return 0;
@@ -2241,7 +2252,7 @@ void checkBoilerExtinguished(unsigned long now) {
   }
   
   // Проверяем время работы вентилятора
-  unsigned long fanWorkTime = (now >= fanStartTime) ? (now - fanStartTime) : (ULONG_MAX - fanStartTime + now);
+  unsigned long fanWorkTime = controlElapsed(millis(), fanStartTime);
   
   if (fanWorkTime >= BOILER_EXTINGUISHED_CHECK_TIME) {
     // Проверяем тренд температуры
@@ -2253,12 +2264,13 @@ void checkBoilerExtinguished(unsigned long now) {
       
       // Если температура упала на заданное значение
       if (tempDrop >= BOILER_EXTINGUISHED_TEMP_DROP) {
+        const float peak = maxTempDuringFan;
         boilerExtinguished = true;
         setFanDesired(false);
         systemState = "КОТЕЛ_ПОГАС";
         
         char details[50];
-        snprintf(details, sizeof(details), "Падение: %.1f°C за %.1fч", tempDrop, fanWorkTime / 3600000.0);
+        snprintf(details, sizeof(details), "Пик %.1f -> %.1f C, вент %lu мин", peak, supplyTemp, fanWorkTime / 60000UL);
         logEvent("BOILER_EXTINGUISHED", details);
         
         // Публикация в MQTT
@@ -2286,11 +2298,13 @@ void checkIgnitionProgress(unsigned long now) {
   }
   
   if (systemEnabled && !coalFeedingActive) setFanDesired(true);
-  unsigned long ignitionElapsed = (now >= ignitionStartTime) ? (now - ignitionStartTime) : (ULONG_MAX - ignitionStartTime + now);
+  // MQTT and the encoder can start ignition after loop() sampled its clock.
+  now = millis();
+  unsigned long ignitionElapsed = controlElapsed(now, ignitionStartTime);
   float tempIncrease = supplyTemp - ignitionStartTemp;
   
   // Проверяем успешность розжига
-  if (tempIncrease >= IGNITION_TEMP_INCREASE) {
+  if (supplyAvailable() && tempIncrease >= IGNITION_TEMP_INCREASE) {
     // Розжиг успешен
     ignitionInProgress = false;
     systemState = "HEATING";
@@ -2324,7 +2338,7 @@ void checkIgnitionProgress(unsigned long now) {
     boilerExtinguished = true;
     
     char details[50];
-    snprintf(details, sizeof(details), "Таймаут %lu мин, +%.1f°C", timeout / 60000, tempIncrease);
+    snprintf(details, sizeof(details), "Розжиг %lu с: %.1f -> %.1f C", ignitionElapsed / 1000UL, ignitionStartTemp, supplyTemp);
     logEvent("IGNITION_FAILED", details);
     
     // Публикация в MQTT
@@ -2343,48 +2357,13 @@ void checkIgnitionProgress(unsigned long now) {
 
 // Настройка NTP клиента
 void setupNTP() {
-  if (!ntpSettings.enabled) {
-    return;
-  }
-  
-  timeClient.setTimeOffset(ntpSettings.timezone * 3600);  // Смещение в секундах
-  timeClient.setUpdateInterval(ntpSettings.updateInterval * 1000);  // Интервал обновления в миллисекундах
-  timeClient.begin();
-  
-  KLog.print("NTP клиент настроен: ");
-  KLog.print(ntpSettings.server);
-  KLog.print(", часовой пояс: UTC+");
-  KLog.println(ntpSettings.timezone);
-  
-  // Первая синхронизация (может занять несколько секунд)
-  KLog.println("Синхронизация времени с NTP сервером...");
-  int attempts = 0;
-  unsigned long lastCheckTime = millis();
-  while (!timeClient.update() && attempts < 10) {
-    unsigned long now = millis();
-    // Неблокирующая задержка 500 мс с yield()
-    if (now - lastCheckTime >= 500 || now < lastCheckTime) {
-      lastCheckTime = now;
-      attempts++;
-      KLog.print(".");
-    }
-    yield();
-    esp_task_wdt_reset();
-  }
-  
-  if (timeClient.update()) {
-    KLog.println("\nВремя синхронизировано!");
-    KLog.print("Текущее время: ");
-    // Используем прямое форматирование здесь
-    unsigned long epochTime = timeClient.getEpochTime();
-    time_t rawTime = epochTime;
-    struct tm *timeInfo = localtime(&rawTime);
-    char timeStr[9];
-    sprintf(timeStr, "%02d:%02d:%02d", timeInfo->tm_hour, timeInfo->tm_min, timeInfo->tm_sec);
-    KLog.println(timeStr);
-  } else {
-    KLog.println("\nОшибка синхронизации времени");
-  }
+  if (!ntpSettings.enabled) return;
+  static char host[256];
+  ntpSettings.server.toCharArray(host, sizeof(host));
+  timeClient.offsetSeconds = int32_t(ntpSettings.timezone) * 3600;
+  const uint32_t seconds = constrain(ntpSettings.updateInterval, 60, 86400);
+  esp_sntp_set_sync_interval(seconds * 1000UL);
+  configTime(0, 0, host, "pool.ntp.org");
 }
 
 // Получение отформатированного времени
@@ -2393,7 +2372,6 @@ String getFormattedTime() {
     return "--:--:--";
   }
   
-  timeClient.update();
   unsigned long epochTime = timeClient.getEpochTime();
   time_t rawTime = epochTime;
   struct tm *timeInfo = localtime(&rawTime);
@@ -2409,7 +2387,6 @@ String getFormattedDate() {
     return "--.--.----";
   }
   
-  timeClient.update();
   unsigned long epochTime = timeClient.getEpochTime();
   time_t rawTime = epochTime;
   struct tm *timeInfo = localtime(&rawTime);
@@ -2685,7 +2662,7 @@ void applySystemEnable(bool enable, const char* source) {
       pumpCoastStartTime = 0;
       pumpStableSince = 0;
       applyPumpCircuitOutputs(false, false);
-      logEvent("PUMP", "стоп, подача холодная");
+      logEvent("PUMP", outdoorForcesPumps() ? "мороз: оба насоса вкл" : "стоп, подача холодная");
     } else {
       startPumpCoast(src);
       logEvent("PUMP", "выбег после остановки");
@@ -2999,7 +2976,24 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   }
 }
 
-bool mqttConnect() {
+// Only the resolver task may touch host/address until it signals completion.
+// The MQTT client, credentials and boiler controls stay on the main task.
+struct BrokerLookup {
+  char host[256];
+  IPAddress address;
+  SemaphoreHandle_t ready = nullptr;
+  bool pending = false;
+  bool ok = false;
+} brokerLookup;
+
+static void resolveBroker(void*) {
+  auto& job = brokerLookup;
+  job.ok = WiFi.hostByName(job.host, job.address) == 1;
+  xSemaphoreGive(job.ready);
+  vTaskDelete(nullptr);
+}
+
+bool mqttConnect(const IPAddress* resolved = nullptr) {
   if (!mqttSettings.enabled) {
     return false;
   }
@@ -3009,7 +3003,8 @@ bool mqttConnect() {
   }
   
   
-  mqttClient.setServer(mqttSettings.server.c_str(), mqttSettings.port);
+  if (resolved) mqttClient.setServer(*resolved, mqttSettings.port);
+  else mqttClient.setServer(mqttSettings.server.c_str(), mqttSettings.port);
   mqttClient.setCallback(mqttCallback);
   // Увеличиваем размер буфера для больших JSON сообщений (ML данные ~540 байт)
   mqttClient.setBufferSize(1024);  // Увеличено с 256 до 1024 байт
@@ -3333,7 +3328,7 @@ void handleEncoderRotation() {
   encoderPosition = 0;
   portEXIT_CRITICAL(&encoderMux);
   if (delta != 0) {
-    int normalizedDelta = delta > 3 ? 3 : (delta < -3 ? -3 : delta);
+    const int normalizedDelta = delta; // ISR already caps the pending detents at +/-16.
     // Изменяем уставку с учетом нормализованной дельты (шаг 0.5 градуса на один клик)
     float newSetpoint = setpoint + (normalizedDelta * 0.5);
     
@@ -3348,18 +3343,14 @@ void handleEncoderRotation() {
     autoSettingsDirty = true;
     lastAutoSettingsChange = millis();
     
-    // Публикация уставки в MQTT (неблокирующая)
-    if (mqttSettings.enabled && mqttClient.connected()) {
-      String topic = mqttSettings.prefix + "/setpoint";
-      mqttClient.publish(topic.c_str(), String(setpoint, 1).c_str(), false);
-      String simpleTopic = mqttSettings.prefix + "/simple/setpoint";
-      mqttClient.publish(simpleTopic.c_str(), String(setpoint, 1).c_str(), false);
-    }
+    // Coalesce network writes until the user finishes rotating.
+    setpointMqttPending = true;
+    lastEncoderRotation = millis();
+    updateDisplay();
     char det[50];
     snprintf(det, sizeof(det), "ENC set=%.1fC", setpoint);
     logEvent("SETPOINT", det);
     
-    lastEncoderRotation = millis(); // Запоминаем время поворота
   }
 }
 
@@ -3379,7 +3370,7 @@ void handleEncoderButton() {
     return;
   }
   if (raw != previousRaw) { previousRaw = raw; rawChangedAt = currentTime; }
-  if (currentTime - rawChangedAt < 30) return;
+  if (currentTime - rawChangedAt < 25) return;
   stable = raw;
   if (!armed) {
     if (!stable) armed = true;
@@ -3389,7 +3380,7 @@ void handleEncoderButton() {
   portENTER_CRITICAL(&encoderMux);
   activity = encoderActivity;
   portEXIT_CRITICAL(&encoderMux);
-  bool rotationQuiet = currentTime - activity >= 300;
+  bool rotationQuiet = currentTime - activity >= 150;
   if (buttonWasPressed && !rotationQuiet) cancelled = true;
   bool currentButtonState = stable;
   const unsigned long BUTTON_MIN_PRESS_MS = 80;
@@ -6144,7 +6135,7 @@ String checkForUpdates() {
   
   // Настройка клиента для HTTPS
   client.setInsecure();  // Отключаем проверку сертификата
-  client.setTimeout(20000);  // 20 секунд таймаут
+  client.setHandshakeTimeout(5);
   
   // Пробуем подключиться
   KLog.println("[Update] Initializing HTTP client...");
@@ -6162,7 +6153,8 @@ String checkForUpdates() {
   
   KLog.println("[Update] HTTP client initialized successfully");
   
-  http.setTimeout(20000);  // 20 секунд таймаут
+  http.setConnectTimeout(3500);
+  http.setTimeout(4000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.addHeader("User-Agent", "ESP32-Kotel/1.0");
   http.addHeader("Accept", "text/plain");
@@ -6965,13 +6957,8 @@ void handleNTPSettingsPost() {
     saveNTPSettingsToEEPROM();
     
     // Переинициализация NTP с новыми настройками
-    if (WiFi.status() == WL_CONNECTED) {
-      if (ntpSettings.enabled) {
-        setupNTP();
-      } else {
-        timeClient.end();
-      }
-    }
+    if (ntpSettings.enabled) setupNTP();
+    else timeClient.end();
     
     DynamicJsonDocument responseDoc(128);
     responseDoc["success"] = true;
@@ -7424,13 +7411,8 @@ void setup() {
     }
   }
   
-  // Инициализация NTP (после подключения к WiFi)
-  if (ntpSettings.enabled) {
-    timeClient.setTimeOffset(ntpSettings.timezone * 3600);
-    timeClient.setUpdateInterval(ntpSettings.updateInterval * 1000);
-    timeClient.begin();
-  }
-  
+  setupNTP();
+
   // Загрузка настроек ML
   loadMLSettingsFromEEPROM();
   loadRelaySettingsFromEEPROM();
@@ -7568,6 +7550,14 @@ void setup() {
 void loop() {
   // Измерение времени начала выполнения loop() для вычисления загрузки CPU
   loopStartTime = micros();
+  uint32_t phaseAt = millis(), longestMs = 0;
+  const char* longest = "loop";
+  auto phaseDone = [&](const char* name) {
+    const uint32_t stamp = millis();
+    const uint32_t elapsed = stamp - phaseAt;
+    if (elapsed > longestMs) { longestMs = elapsed; longest = name; }
+    phaseAt = stamp;
+  };
   
   // Единая переменная времени для всего цикла (защита от переполнения millis())
   unsigned long now = millis();
@@ -7575,6 +7565,8 @@ void loop() {
   
   // Watchdog timer - сбрасываем каждый цикл для обнаружения зависаний
   esp_task_wdt_reset();
+  handleEncoder();
+  now = millis();
   serviceAutoSettingsSave();  // Before potentially slow network operations.
   confirmOtaIfHealthy();
   servicePendingSpiffs();
@@ -7634,8 +7626,10 @@ void loop() {
     }
   }
   
+  phaseDone("startup");
   noteLoopStage("http");
   server.handleClient();
+  phaseDone("http");
   now = millis();
   serviceSupplyGuard(now);
   
@@ -7645,6 +7639,7 @@ void loop() {
   }
   serviceChart(now);
   
+  phaseDone("storage");
   // Автоматическая проверка обновлений
   if (updateSettings.autoCheckEnabled && WiFi.status() == WL_CONNECTED) {
     unsigned long timeSinceLastCheck = (updateSettings.lastCheckTime == 0) ? ULONG_MAX :
@@ -7665,6 +7660,17 @@ void loop() {
     }
   }
   
+  phaseDone("update");
+  handleEncoder();
+  now = millis();
+  auto& lookup = brokerLookup;
+  if (lookup.pending && xSemaphoreTake(lookup.ready, 0) == pdTRUE) {
+    lookup.pending = false;
+    if (lookup.ok && mqttSettings.enabled && WiFi.status() == WL_CONNECTED &&
+        mqttSettings.server == lookup.host && !mqttClient.connected()) {
+      mqttConnect(&lookup.address);
+    }
+  }
   // Обработка MQTT (неблокирующая)
   if (mqttSettings.enabled && WiFi.status() == WL_CONNECTED) {
     static bool mqttWasConnected = false;
@@ -7679,9 +7685,13 @@ void loop() {
       }
       static unsigned long lastReconnect = 0;
       // Защита от переполнения millis()
-      if (now - lastReconnect > 10000 || now < lastReconnect) {  // Пробуем реже - каждые 10 секунд
+      if (!lookup.pending && uint32_t(now - lastReconnect) > 10000UL) {
         lastReconnect = now;
-        mqttConnect();
+        if (!lookup.ready) lookup.ready = xSemaphoreCreateBinary();
+        if (lookup.ready && mqttSettings.server.length() < sizeof(lookup.host)) {
+          mqttSettings.server.toCharArray(lookup.host, sizeof(lookup.host));
+          lookup.pending = xTaskCreate(resolveBroker, "mqttDNS", 4096, nullptr, 1, nullptr) == pdPASS;
+        }
       }
     } else {
       mqttWasConnected = true;
@@ -7694,7 +7704,7 @@ void loop() {
       if (circuitsMqttPending) {
         publishCircuitsMqtt();
       }
-      if (setpointMqttPending) {
+      if (setpointMqttPending && uint32_t(millis() - lastEncoderRotation) >= 220UL) {
         setpointMqttPending = false;
         if (mqttClient.connected()) {
           String topic = mqttSettings.prefix + "/setpoint";
@@ -7766,6 +7776,7 @@ void loop() {
     }
   }
   
+  phaseDone("mqtt");
   // Обработка результатов сканирования WiFi (асинхронное)
   processWiFiScanResults();
   
@@ -7774,6 +7785,7 @@ void loop() {
   
   // Обработка энкодера
   handleEncoder();
+  now = millis(); // Never apply timestamps from before an encoder/MQTT command.
   
   // Проверка и обработка подброса угля
   checkCoalFeeding();
@@ -7841,7 +7853,7 @@ void loop() {
       
       // 3. Проверка таймаута разогрева — SAFE STOP (FAN OFF + soft stop + coast)
       if (heatingStartTime > 0 && fanState && uint32_t(now - supplyGuard.lastGood) <= SupplyGuard::sampleGapMs) {
-        unsigned long heatingElapsed = ((now >= heatingStartTime) ? (now - heatingStartTime) : (ULONG_MAX - heatingStartTime + now)) / 60000;  // минуты
+        unsigned long heatingElapsed = controlElapsed(millis(), heatingStartTime) / 60000UL;
         if (heatingElapsed >= autoSettings.heatingTimeout) {
           if (supplyTemp < autoSettings.setpoint - 5) {
             systemState = "HEATING_TIMEOUT";
@@ -7932,7 +7944,7 @@ void loop() {
   
   // Проверка прогресса розжига (для всех режимов)
   if (ignitionInProgress) {
-    checkIgnitionProgress(now);
+    checkIgnitionProgress(millis());
   }
   
   // Обновление статистики вентилятора
@@ -7954,6 +7966,7 @@ void loop() {
   
   // Автоматическое управление насосом (вкл/выкл + выбег + защита по росту подачи)
   noteLoopStage("pump");
+  now = millis();
   updatePumpLogic(now);
   
   // Синхронизация состояния реле с переменными (важно для надежности)
@@ -7979,11 +7992,7 @@ void loop() {
     updateDisplay();
   }
   
-  // Обновление NTP времени (если включено)
-  if (ntpSettings.enabled && WiFi.status() == WL_CONNECTED) {
-    timeClient.update();
-  }
-  
+  phaseDone("control");
   // Обновление температур с датчиков (каждые 3 секунды для сбора данных за 30 секунд)
   static unsigned long lastTempUpdate = 0;
   if (sensorsRelayState && (requestFreshConversion || tempRequestPending || now - lastTempUpdate >= 3000)) {
@@ -8001,6 +8010,7 @@ void loop() {
   
   // Вычисление загрузки CPU (обновление раз в секунду)
   // Измеряем время выполнения текущего loop()
+  phaseDone("sensors");
   unsigned long loopEndTime = micros();
   unsigned long currentLoopTime;
   
@@ -8017,12 +8027,12 @@ void loop() {
   if (thisLoopMs > maxLoopMs) {
     maxLoopMs = thisLoopMs;
   }
-  if (thisLoopMs >= 8000UL) {
+  if (thisLoopMs >= 1500UL) {
     static unsigned long lastSlowLog = 0;
     if (lastSlowLog == 0 || now - lastSlowLog >= 60000UL || now < lastSlowLog) {
       lastSlowLog = now;
       char slow[40];
-      snprintf(slow, sizeof(slow), "цикл %lu мс", (unsigned long)thisLoopMs);
+      snprintf(slow, sizeof(slow), "%lums %s=%lums", thisLoopMs, longest, (unsigned long)longestMs);
       logEvent("LOOP", slow);
     }
   }

@@ -1,0 +1,28 @@
+#include <cassert>
+#include <cstdio>
+#define portENTER_CRITICAL(x)
+#define portEXIT_CRITICAL(x)
+int encoderPosition, draws;
+bool encoderLocked, setpointMqttPending, autoSettingsDirty;
+unsigned long lastAutoSettingsChange, lastEncoderRotation;
+float setpoint=60;
+struct { float setpoint; } autoSettings;
+unsigned long millis(){return 1234;}
+void updateDisplay(){++draws;}
+void logEvent(const char*,const char*){}
+// PRODUCTION_FUNCTION
+int main(){
+  encoderPosition=10;
+  handleEncoderRotation();
+  assert(setpoint==65 && autoSettings.setpoint==65 && draws==1);
+  assert(autoSettingsDirty && setpointMqttPending && lastEncoderRotation==1234);
+  handleEncoderRotation();
+  assert(draws==1);
+  encoderPosition=-16;
+  handleEncoderRotation();
+  assert(setpoint==57 && draws==2);
+  encoderLocked=true;
+  encoderPosition=6;
+  handleEncoderRotation();
+  assert(encoderPosition==0 && setpoint==57 && draws==2);
+}

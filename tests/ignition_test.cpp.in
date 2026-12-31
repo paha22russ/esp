@@ -1,0 +1,51 @@
+#include <cassert>
+#include <cstdio>
+#include <string>
+#include "ControlTiming.h"
+using String = std::string;
+struct { bool fault; } supplyGuard;
+struct { bool enabled; String prefix; } mqttSettings;
+struct { bool connected(){return false;} void publish(const char*,const char*,bool){} } mqttClient;
+struct { template<class T> void print(T){} template<class T> void println(T){} } KLog;
+bool systemEnabled=true, coalFeedingActive, otaSafeMode, ignitionInProgress=true;
+bool boilerExtinguished, fan, valid=true;
+unsigned long heatingStartTime, ignitionStartTime=10001, tick=10002;
+float supplyTemp=21.4f, ignitionStartTemp=21.4f;
+String systemState, event;
+unsigned long millis(){return tick;}
+bool supplyAvailable(){return valid;}
+void beginFanCycle(unsigned long){}
+void setFanDesired(bool on){fan=on;}
+void logEvent(const char* type,const char*){event=type;}
+void applySystemEnable(bool enabled,const char*){systemEnabled=enabled;}
+// PRODUCTION_FUNCTION
+int main(){
+  assert(controlElapsed(10000,10001)==0);
+  assert(controlElapsed(4,0xfffffffeu)==6);
+  checkIgnitionProgress(10000);
+  assert(fan && ignitionInProgress && event.empty());
+  tick=ignitionStartTime+1199999;
+  checkIgnitionProgress(tick);
+  assert(ignitionInProgress);
+  tick++;
+  checkIgnitionProgress(tick);
+  assert(!fan && !systemEnabled && event=="IGNITION_FAILED");
+  ignitionInProgress=systemEnabled=true;
+  ignitionStartTemp=supplyTemp=30;
+  ignitionStartTime=0xfffffff0u;
+  tick=599983;
+  checkIgnitionProgress(tick);
+  assert(ignitionInProgress);
+  tick++;
+  checkIgnitionProgress(tick);
+  assert(!systemEnabled && !ignitionInProgress);
+  ignitionInProgress=systemEnabled=true;
+  ignitionStartTime=tick;
+  supplyTemp=32;
+  valid=false;
+  checkIgnitionProgress(++tick);
+  assert(ignitionInProgress);
+  valid=true;
+  checkIgnitionProgress(++tick);
+  assert(!ignitionInProgress && systemEnabled && event=="IGNITION_SUCCESS");
+}

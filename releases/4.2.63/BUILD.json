@@ -1,0 +1,8 @@
+{
+  "version": "4.2.63",
+  "size": 1190768,
+  "sha256": "29dc81fd912a3774caf4e2703a3f98e477b851924c657f4abbe5abebeb070fbe",
+  "build": "SUCCESS",
+  "tests": "Host C++ and JS tests passed including ignition, rollover, frost and encoder",
+  "hardware_tested": false
+}

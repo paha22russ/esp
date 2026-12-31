@@ -11,6 +11,8 @@ if Path(cxx[0]).stem == "zig":
 root = Path(__file__).resolve().parents[1]
 source = (root / 'src/main.cpp').read_text(encoding='utf-8')
 cases = [
+    ('encoder_rotation_test', 'void handleEncoderRotation() {', '// Обработка кнопки энкодера'),
+    ('ignition_test', 'void checkIgnitionProgress(unsigned long now) {', '// Настройка NTP клиента'),
     ('encoder_decoder_test', 'void IRAM_ATTR encoderISR()', '// Обновление дисплея OLED'),
     ('encoder_button_test', 'void handleEncoderButton()', '// Главная функция обработки энкодера'),
 ]
@@ -27,11 +29,14 @@ with tempfile.TemporaryDirectory() as folder:
     for name, start, end in cases:
         a = source.index(start)
         function = source[a:source.index(end, a)]
+        if name == 'ignition_test':
+            function = ''.join(line + '\n' for line in source.splitlines()
+                               if line.startswith(('const unsigned long IGNITION_TIMEOUT_', 'const float IGNITION_TEMP_INCREASE'))) + function
         harness = (root / 'tests' / (name + '.cpp.in')).read_text(encoding='utf-8')
         cpp = Path(folder) / (name + '.cpp')
         executable = Path(folder) / (name + '.exe')
         cpp.write_text(harness.replace('// PRODUCTION_FUNCTION', function), encoding='utf-8')
-        subprocess.run([*cxx, '-std=c++14', str(cpp), '-o', str(executable)], check=True)
+        subprocess.run([*cxx, '-std=c++14', '-I' + str(root / 'src'), str(cpp), '-o', str(executable)], check=True)
         subprocess.run([str(executable)], check=True)
         print(name + ': PASS')
     subprocess.run([*cxx, '-std=c++14', '-c', str(root / 'tests/supply_guard_compile_test.cpp'),
