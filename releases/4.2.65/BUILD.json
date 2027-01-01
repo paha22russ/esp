@@ -1,0 +1,9 @@
+{
+  "version": "4.2.65",
+  "size": 1193808,
+  "sha256": "2cdf41211612688890ea188958f3c91748a94123d4a8d6fbbf674c20bc089c36",
+  "build": "SUCCESS",
+  "tests": "Host C++ and JS tests passed including ignition, rollover, frost and encoder",
+  "hardware_tested": true,
+  "verification": "Boot confirmed, live API, held readings, reset and high-temperature event observed. No independent reference thermometer."
+}

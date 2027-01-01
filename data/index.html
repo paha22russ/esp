@@ -2397,6 +2397,16 @@
             }
         }
 
+        function temperatureText(d, key) {
+            const previous = d.previous && d.previous[key];
+            const supply = key === 'supplyTemp';
+            const hot = supply && (d.state === 'OVERHEAT' ||
+                (Number.isFinite(d[key]) && d[key] >= d.overheatTemp));
+            if (!hot && Number.isFinite(previous)) return '≈' + previous.toFixed(1);
+            if (supply && d.supplyTempValid === false) return '--';
+            return Number.isFinite(d[key]) ? d[key].toFixed(1) : '--';
+        }
+
         function faultReasons(d) {
             if (!d) return ['Нет связи с контроллером. Показания на экране могли устареть.'];
             const list = [];
@@ -2405,7 +2415,7 @@
             if (d.supplyConfigured === false) list.push('В настройках не выбран датчик подачи.');
             else if (d.supplyRecoveryStable) list.push('Датчик подачи снова отвечает. Идёт проверка стабильности показаний.');
             else if (d.supplySensorFault || d.state === 'SENSOR_FAULT') list.push('Нет достоверной температуры подачи более 5 минут. Проверьте датчик и его подключение.');
-            else if (d.sensorsRestarting) list.push('Проверка датчика подачи после запуска или сброса питания.');
+            else if (d.sensorsRestarting) list.push('Проверка датчика подачи. Знак ≈ означает последнее показание, до 15 секунд.');
             else if (d.supplyTempValid === false) list.push('Нет свежих показаний датчика подачи.');
             if (d.state === 'HEATING_TIMEOUT') list.push('Превышено время нагрева.');
             if (d.coalBurned || d.state === 'COAL_BURNED') list.push('Контроллер обнаружил прогорание топлива.');
@@ -2536,7 +2546,7 @@
                     // Обновление температуры подачи
                     const supplyTempValue = document.getElementById('supplyTempValue');
                     if (supplyTempValue) {
-                        const newValue = d.supplyTempValid !== false && Number.isFinite(d.supplyTemp) ? d.supplyTemp.toFixed(1) : '--';
+                        const newValue = temperatureText(d, 'supplyTemp');
                         if (supplyTempValue.textContent !== newValue) {
                             supplyTempValue.textContent = newValue;
                         }
@@ -2584,7 +2594,7 @@
                     // Обновление температуры обратки
                     const returnTemp = document.getElementById('returnTemp');
                     if (returnTemp) {
-                        returnTemp.textContent = Number.isFinite(d.returnTemp) ? d.returnTemp.toFixed(1) : '--';
+                        returnTemp.textContent = temperatureText(d, 'returnTemp');
                     }
                     
                     // Предупреждение о низкой температуре обратки
@@ -2596,13 +2606,13 @@
                     // Обновление температуры котельной
                     const boilerTemp = document.getElementById('boilerTemp');
                     if (boilerTemp) {
-                        boilerTemp.textContent = Number.isFinite(d.boilerTemp) ? d.boilerTemp.toFixed(1) : '--';
+                        boilerTemp.textContent = temperatureText(d, 'boilerTemp');
                     }
                     
                     // Обновление температуры улицы
                     const outdoorTemp = document.getElementById('outdoorTemp');
                     if (outdoorTemp) {
-                        outdoorTemp.textContent = Number.isFinite(d.outdoorTemp) ? d.outdoorTemp.toFixed(1) : '--';
+                        outdoorTemp.textContent = temperatureText(d, 'outdoorTemp');
                     }
                     
                     // Обновление стрелочек тренда температуры (рост/падение)

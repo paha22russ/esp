@@ -58,7 +58,7 @@ extern "C" bool verifyRollbackLater() { return true; }
 #define EEPROM_ADDR_FAN_STATS 4400  // Статистика работы вентилятора (около 50 байт)
 
 // Версия прошивки
-#define FIRMWARE_VERSION "4.2.64"
+#define FIRMWARE_VERSION "4.2.65"
 #include "EventJournal.h"
 #include "OtaResultPolicy.h"
 #include "SettingsStore.h"
@@ -697,7 +697,7 @@ void updateDisplay() {
     systemState == "HEATING_TIMEOUT" ? "ДОЛГИЙ НАГРЕВ" :
     systemState == "COAL_BURNED" ? "УГОЛЬ ПРОГОРЕЛ" :
     !sensorsRelayState ? "СБРОС ДАТЧИКОВ" :
-    !fresh ? "ЖДУ ДАТЧИК" :
+    (!fresh || supplyFilter.recheck) ? "ЖДУ ДАТЧИК" :
     coalFeedingActive ? "ПОДБРОС" :
     ignitionInProgress ? "РОЗЖИГ" :
     boilerExtinguished || systemState == "КОТЕЛ_ПОГАС" ? "КОТЕЛ ПОГАС" :
@@ -715,7 +715,9 @@ void updateDisplay() {
     u8g2.drawFrame(120, 1, 4, 4);
   }
   char value[16] = "--";
-  if (fresh) snprintf(value, sizeof(value), "%.1f", supplyTemp);
+  if (!hot && !supplyGuard.fault && supplyFilter.held(now))
+    snprintf(value, sizeof(value), "~%.1f", supplyFilter.displayed);
+  else if (fresh) snprintf(value, sizeof(value), "%.1f", supplyTemp);
   u8g2.setFont(u8g2_font_ncenB14_tr);
   u8g2.drawStr(1, 30, value);
   u8g2.drawCircle(4 + u8g2.getStrWidth(value), 16, 2);
@@ -867,7 +869,11 @@ void sensorPowerChanged() {
   tempRequestPending = false;
   requestFreshConversion = true;
   firstBusReady = secondBusReady = false;
-  supplyFilter = returnFilter = boilerFilter = outsideFilter = TemperatureFilter{};
+  supplyFilter.powerChanged();
+  returnFilter.powerChanged();
+  boilerFilter.powerChanged();
+  outsideFilter.powerChanged();
+  if (supplyGuard.seen) logEvent("SENSOR_POWER", sensorsRelayState ? "Питание датчиков вкл" : "Питание датчиков выкл");
   supplyGuard.sample(millis(), DEVICE_DISCONNECTED_C, false);
 }
 
@@ -899,9 +905,25 @@ void updateTemperatures() {
   auto readChannel = [&](const String& address, TemperatureFilter& filter,
                          float& target, unsigned long& stamp, TemperatureHistory& history) {
     float raw = getTemperatureByAddress(address);
-    if (!filter.accept(now, raw)) {
-      if (filter.pending85) requestFreshConversion = true;
+    const bool supply = &filter == &supplyFilter;
+    const float limit = workMode == 1 ? comfortSettings.warningTemp : autoSettings.overheatTemp;
+    const bool restarting = filter.recovering;
+    if (!filter.accept(now, raw, supply ? limit : 126.0f)) {
+      if (filter.pending85) {
+        requestFreshConversion = true;
+        if (supply && raw >= limit) setFanDesired(false);
+      }
       return false;
+    }
+    if (filter.recheck) requestFreshConversion = true;
+    if (supply && raw >= limit) {
+      setFanDesired(false);
+      if (restarting) {
+        char detail[50];
+        snprintf(detail, sizeof(detail), "Первая подача %.2f C", raw);
+        logEvent("SENSOR_HOT", detail);
+        requestFreshConversion = true;
+      }
     }
     // A previous power-on value must not permanently pin the return temperature.
     // Trend filtering is independent of the actual reading.
@@ -1985,7 +2007,7 @@ void logEvent(const char* eventType, const char* details) {
   
   // Group frequent transitions and startup messages. Preserve urgent events immediately.
   bool defer = !strcmp(eventType, "FAN") || !strcmp(eventType, "PUMP") ||
-               !strcmp(eventType, "LOOP") || !strcmp(eventType, "SETPOINT") || !strcmp(eventType, "CIRC") ||
+               !strcmp(eventType, "SENSOR_POWER") || !strcmp(eventType, "LOOP") || !strcmp(eventType, "SETPOINT") || !strcmp(eventType, "CIRC") ||
                !strcmp(eventType, "BOOT") || !strcmp(eventType, "SETTINGS_MIGRATE");
   if (!defer && !eventLogSaveError) saveEventLogToSpiffs();
   KLog.print("[Event] ");
@@ -3722,7 +3744,7 @@ void writeActuatorGpios() {
 }
 
 void setFanDesired(bool on) {
-  if (on && (supplyGuard.fault || otaSafeMode)) on = false;
+  if (on && (supplyGuard.fault || otaSafeMode || supplyFilter.pending85)) on = false;
   if (on && isSupplyTempValid() && supplyTemp >= (workMode == 1 ? comfortSettings.warningTemp : autoSettings.overheatTemp)) on = false;
   if (fanState == on) {
     if (on && fanStartTime == 0) {
@@ -4322,7 +4344,16 @@ void handleStatus() {
   doc["workModeName"] = (workMode == 0) ? "Авто" : "Комфорт";
   doc["homeTempSensorValid"] = isHomeTempSensorValid(millis());  // Статус датчика температуры дома
   doc["homeTempSensorLWTOnline"] = homeTempSensorLWTOnline;  // LWT статус датчика (online/offline)
-  doc["sensorsRestarting"] = !sensorsRelayState || supplyFilter.pending85;
+  doc["sensorsRestarting"] = !sensorsRelayState || supplyFilter.pending85 || supplyFilter.recheck;
+  const uint32_t displayNow = millis();
+  auto addHeld = [&](const char* key, const TemperatureFilter& channel) {
+    if (channel.held(displayNow)) doc["previous"][key] = channel.displayed;
+  };
+  if (!supplyGuard.fault && systemState != "OVERHEAT" && comfortState != "OVERHEAT")
+    addHeld("supplyTemp", supplyFilter);
+  addHeld("returnTemp", returnFilter);
+  addHeld("boilerTemp", boilerFilter);
+  addHeld("outdoorTemp", outsideFilter);
   doc["supplyConfigured"] = sensorMapping.supply.length() == 16;
   doc["overheatTemp"] = workMode == 1 ? comfortSettings.warningTemp : autoSettings.overheatTemp;
   doc["supplySensorFault"] = supplyGuard.fault;

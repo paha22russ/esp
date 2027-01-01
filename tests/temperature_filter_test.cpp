@@ -28,4 +28,26 @@ int main() {
   assert(supply.accept(600, 85));
   assert(!other.accept(30000, 85));
   assert(other.accept(30800, 41));
+  TemperatureFilter reset;
+  assert(reset.accept(1000, 68, 77));
+  reset.powerChanged();
+  assert(reset.held(4000) && !reset.fresh(4000));
+  reset.powerChanged();
+  assert(reset.accept(4800, 74, 77) && reset.recheck);
+  assert(reset.held(4800) && reset.displayed == 68 && reset.last == 74);
+  assert(reset.accept(5600, 69, 77) && !reset.held(5600));
+  reset.powerChanged();
+  assert(reset.accept(9000, 82.25f, 77) && !reset.held(9000));
+  assert(reset.displayed == 82.25f);
+  reset.powerChanged();
+  assert(!reset.accept(10000, 85, 77) && reset.pending85);
+  assert(reset.accept(10800, 85, 77) && reset.displayed == 85);
+  reset.powerChanged();
+  assert(!reset.held(25801));
+  assert(!reset.accept(26000, -127) && !reset.held(26000));
+  assert(reset.accept(27000, 62) && reset.recheck);
+  assert(reset.accept(27800, 63) && !reset.recheck);
+  assert(reset.accept(0xffffff00U, 55));
+  reset.powerChanged();
+  assert(reset.held(500) && !reset.held(16000));
 }
